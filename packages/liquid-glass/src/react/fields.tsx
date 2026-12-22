@@ -192,6 +192,7 @@ function Field({
         !onSend && icon
       )}
       <input
+        style={{ caretColor: glass.tint?? undefined }}
         tabIndex={open ? undefined : -1}
         aria-hidden={!open || undefined}
         ref={merged}

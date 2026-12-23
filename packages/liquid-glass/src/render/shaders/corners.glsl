@@ -15,6 +15,9 @@ const float SQUIRCLE_ROOT = 1.28847051;
 const float SQUIRCLE_M1 = 1.38235843;
 const float SQUIRCLE_K1 = -0.0616609565;
 const float SQUIRCLE_K2 = 0.5811269;
+// Strictly greater than tan(HALF_PI - SQUIRCLE_PA) = 0.74203121: inside this wedge both
+// coordinates lie on the circular arc for every smoothing <= SQUIRCLE (psi < pa).
+const float SQUIRCLE_ARC_SLOPE = 0.7421;
 
 // A transition of smoothing s, at polar angle psi from the edge's own axis: rho / r and its
 // derivative with psi. psi runs from the arc's end (pi/2 - pi/4 s) to the edge (pi/2 + atan s).
@@ -64,7 +67,7 @@ struct Corner {
   float sTop;
   float sSide;
   float edge;
-  float span;
+  float span2;
   // Field.r: the radius of the corner on the point's side of the centre
   float quadrant;
 };
@@ -87,25 +90,32 @@ Corner cornerOf(vec2 p, vec4 box, vec4 radii, vec4 splits, float smoothing) {
   c.quadrant = min(qr, min(h.x, h.y));
   float most = SQUIRCLE * clamp(smoothing, 0.0, 1.0);
   // Smoothing along the horizontal edge (it eases into the top or bottom) and the vertical one.
-  c.sTop = c.r > 1e-3 ? clamp(shareX / c.r - 1.0, 0.0, most) : 0.0;
-  c.sSide = c.r > 1e-3 ? clamp(shareY / c.r - 1.0, 0.0, most) : 0.0;
+  float invR = c.r > 1e-3 ? 1.0 / c.r : 0.0;
+  c.sTop = invR > 0.0 ? clamp(shareX * invR - 1.0, 0.0, most) : 0.0;
+  c.sSide = invR > 0.0 ? clamp(shareY * invR - 1.0, 0.0, most) : 0.0;
   // Measured from the owning corner, not mirrored about the middle: a corner's region can
   // reach past the middle when it is the larger of the two on its side.
   c.side = vec2(left ? -1.0 : 1.0, top ? -1.0 : 1.0);
   c.q = rel * c.side - (h - c.r);
   c.edge = max(c.q.x, c.q.y) - c.r;
-  c.span = length(c.q);
+  c.span2 = dot(c.q, c.q);
   return c;
 }
 
 // The corner lies between the rays (1, -sSide) and (-sTop, 1).
 bool inCurve(Corner c) {
-  return c.r > 1e-3 && c.span > 1e-4 && c.q.y >= -c.sSide * c.q.x && c.q.x >= -c.sTop * c.q.y;
+  return c.r > 1e-3 && c.span2 > 1e-8 && c.q.y >= -c.sSide * c.q.x && c.q.x >= -c.sTop * c.q.y;
 }
 
 // Circular on both sides, the curve is the arc itself: rho = r, no slope.
 bool circular(Corner c) {
   return c.sTop < 1e-3 && c.sSide < 1e-3;
+}
+
+// Inside the middle wedge of the corner quadrant, every smoothing <= SQUIRCLE stays on its
+// circular arc (rho = r, slope = 0), skipping atan() and the Hermite transition.
+bool onArc(Corner c) {
+  return c.q.x > 0.0 && c.q.y > 0.0 && c.q.x >= c.q.y * SQUIRCLE_ARC_SLOPE && c.q.y >= c.q.x * SQUIRCLE_ARC_SLOPE;
 }
 
 // The curve in polar form around the arc's centre, at the point: rho and its slope relative to rho.
@@ -123,15 +133,17 @@ float cornerDistance(Corner c, float bezel, out vec2 normal) {
   normal = vec2(0.0, -1.0);
   float d = c.edge;
   if (inCurve(c)) {
-    vec2 u = c.q / c.span;
-    if (circular(c)) {
+    float invSpan = inversesqrt(c.span2);
+    float span = c.span2 * invSpan;
+    vec2 u = c.q * invSpan;
+    if (circular(c) || onArc(c)) {
       normal = u * c.side;
-      d = max(c.span - c.r, c.edge);
+      d = max(span - c.r, c.edge);
     } else {
       vec2 curve = curveAt(c);
       float invStretch = inversesqrt(1.0 + curve.y * curve.y);
       normal = (u - curve.y * vec2(-u.y, u.x)) * invStretch * c.side;
-      d = max((c.span - curve.x) * invStretch, c.edge);
+      d = max((span - curve.x) * invStretch, c.edge);
     }
   } else if (max(c.q.x, c.q.y) > 0.0) {
     // Beside one straight edge.
@@ -139,8 +151,30 @@ float cornerDistance(Corner c, float bezel, out vec2 normal) {
   } else {
     // Along the straight edges, lean towards every edge that is nearly as close, so the bend
     // turns smoothly around tight corners instead of folding along the diagonal.
-    vec2 w = exp((c.q - max(c.q.x, c.q.y)) / max(bezel * 0.35, 1.0));
-    normal = normalize(w * c.side);
+    float diff = abs(c.q.x - c.q.y);
+    float scale = max(bezel * 0.35, 1.0);
+    if (diff > 18.0 * scale) {
+      normal = (c.q.x > c.q.y ? vec2(1.0, 0.0) : vec2(0.0, 1.0)) * c.side;
+    } else {
+      float e = exp(-diff / scale);
+      float invLen = inversesqrt(1.0 + e * e);
+      normal = (c.q.x > c.q.y ? vec2(1.0, e) : vec2(e, 1.0)) * (invLen * c.side);
+    }
+  }
+  return d;
+}
+
+// The same distance as cornerDistance, without the normal (single-return for FXC).
+float cornerDistanceOnly(Corner c) {
+  float d = c.edge;
+  if (inCurve(c)) {
+    float span = sqrt(c.span2);
+    if (circular(c) || onArc(c)) {
+      d = max(span - c.r, c.edge);
+    } else {
+      vec2 curve = curveAt(c);
+      d = max((span - curve.x) * inversesqrt(1.0 + curve.y * curve.y), c.edge);
+    }
   }
   return d;
 }
@@ -150,16 +184,23 @@ float coverage(float d) {
   return 1.0 - smoothstep(-0.8 * uPixel, 0.8 * uPixel, d);
 }
 
+float coverageFast(float d, float e, float invBand) {
+  float t = clamp((d + e) * invBand, 0.0, 1.0);
+  return 1.0 - t * t * (3.0 - 2.0 * t);
+}
+
 // Coverage of a thin stroke that fades from the boundary toward positive d. Average
 // three nested strokes to approximate a smoothstep falloff across its width. Subtract
 // the same silhouette each time so the stroke never overlaps the opposite side.
 float rimCoverage(float d, float width) {
   float stroke = 0.0;
-  if (d > -0.8 * uPixel && d < width + 0.8 * uPixel) {
-    float inner = coverage(d - width * 0.173);
-    float middle = coverage(d - width * 0.5);
-    float outer = coverage(d - width * 0.827);
-    stroke = max((7.0 * (inner + outer) + 16.0 * middle) / 30.0 - coverage(d), 0.0);
+  float e = 0.8 * uPixel;
+  if (d > -e && d < width + e) {
+    float invBand = 0.625 / uPixel;
+    float inner = coverageFast(d - width * 0.173, e, invBand);
+    float middle = coverageFast(d - width * 0.5, e, invBand);
+    float outer = coverageFast(d - width * 0.827, e, invBand);
+    stroke = max((7.0 * (inner + outer) + 16.0 * middle) * (1.0 / 30.0) - coverageFast(d, e, invBand), 0.0);
   }
   return stroke;
 }

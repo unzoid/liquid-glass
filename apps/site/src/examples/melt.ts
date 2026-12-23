@@ -1,11 +1,34 @@
 /** How often the picture is halved: the last copy is 32 times smaller, a blur of some 26 px. */
 const STEPS = 5;
 
-const sheet = (width: number, height: number) => {
-  const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
-  return canvas;
+interface Scratch {
+  readonly canvas: HTMLCanvasElement;
+  readonly pen: CanvasRenderingContext2D;
+}
+
+const levelPool: Scratch[] = [];
+const overPool: Scratch[] = [];
+
+const acquire = (pool: Scratch[], index: number, width: number, height: number): Scratch => {
+  let slot = pool[index];
+  if (!slot) {
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    slot = { canvas, pen: canvas.getContext("2d")! };
+    pool[index] = slot;
+    return slot;
+  }
+  const { canvas, pen } = slot;
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width;
+    canvas.height = height;
+  } else {
+    pen.setTransform(1, 0, 0, 1, 0, 0);
+    pen.globalCompositeOperation = "source-over";
+    pen.clearRect(0, 0, width, height);
+  }
+  return slot;
 };
 
 /**
@@ -30,12 +53,13 @@ export function paintMelt(canvas: HTMLCanvasElement, image: HTMLImageElement, ho
   const width = Math.ceil(box.width / even) * even;
   const height = Math.ceil(tall / even) * even;
 
-  const levels = Array.from({ length: STEPS + 1 }, (_, i) => sheet(width >> i, height >> i));
-  const pens = levels.map((level) => level.getContext("2d")!);
+  const levels: Scratch[] = [];
+  for (let i = 0; i <= STEPS; i++) levels.push(acquire(levelPool, i, width >> i, height >> i));
+
   const fit = Math.max(box.width / image.naturalWidth, box.height / image.naturalHeight);
   const size = { width: image.naturalWidth * fit, height: image.naturalHeight * fit };
-  pens[0]!.setTransform(width / box.width, 0, 0, height / tall, 0, 0);
-  pens[0]!.drawImage(
+  levels[0]!.pen.setTransform(width / box.width, 0, 0, height / tall, 0, 0);
+  levels[0]!.pen.drawImage(
     image,
     (box.width - size.width) / 2,
     (box.height - size.height) / 2 - (box.height - tall),
@@ -43,7 +67,7 @@ export function paintMelt(canvas: HTMLCanvasElement, image: HTMLImageElement, ho
     size.height,
   );
   for (let i = 1; i <= STEPS; i++)
-    pens[i]!.drawImage(levels[i - 1]!, 0, 0, width >> i, height >> i);
+    levels[i]!.pen.drawImage(levels[i - 1]!.canvas, 0, 0, width >> i, height >> i);
 
   /** Keep what `pen` has up to `n` steps from the bottom, fading out over the next one. */
   const step = (1 - hold / 100) / (STEPS + 1);
@@ -57,14 +81,18 @@ export function paintMelt(canvas: HTMLCanvasElement, image: HTMLImageElement, ho
     pen.fillRect(0, 0, w, h);
   };
   for (let i = STEPS - 1; i >= 0; i--) {
-    const over = sheet(width >> i, height >> i).getContext("2d")!;
-    over.drawImage(levels[i + 1]!, 0, 0, width >> i, height >> i);
-    keep(over, STEPS - 1 - i);
-    pens[i]!.setTransform(1, 0, 0, 1, 0, 0);
-    pens[i]!.drawImage(over.canvas, 0, 0);
+    const over = acquire(overPool, i, width >> i, height >> i);
+    over.pen.drawImage(levels[i + 1]!.canvas, 0, 0, width >> i, height >> i);
+    keep(over.pen, STEPS - 1 - i);
+    levels[i]!.pen.setTransform(1, 0, 0, 1, 0, 0);
+    levels[i]!.pen.drawImage(over.canvas, 0, 0);
   }
-  keep(pens[0]!, STEPS);
-  canvas.width = width;
-  canvas.height = height;
-  context.drawImage(levels[0]!, 0, 0);
+  keep(levels[0]!.pen, STEPS);
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width;
+    canvas.height = height;
+  } else {
+    context.clearRect(0, 0, width, height);
+  }
+  context.drawImage(levels[0]!.canvas, 0, 0);
 }

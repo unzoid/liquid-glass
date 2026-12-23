@@ -36,9 +36,9 @@ void main() {
       vec2 cell = vec2(float(x), float(y));
       vec2 jitter = fract(sin(vec2(dot(cell, vec2(12.9898, 78.233)), dot(cell, vec2(39.3468, 11.135)))) * 43758.5453);
       vec2 uv = baseUv + (cell + jitter) * stepUv;
-      float l = dot(texture(uBackdrop, uv).rgb, LUMA);
-      float across = dot(texture(uBackdrop, uv + vec2(offset.x, 0.0)).rgb, LUMA);
-      float down = dot(texture(uBackdrop, uv + vec2(0.0, offset.y)).rgb, LUMA);
+      float l = dot(textureLod(uBackdrop, uv, 0.0).rgb, LUMA);
+      float across = dot(textureLod(uBackdrop, uv + vec2(offset.x, 0.0), 0.0).rgb, LUMA);
+      float down = dot(textureLod(uBackdrop, uv + vec2(0.0, offset.y), 0.0).rgb, LUMA);
       detail += abs(across - l) + abs(down - l);
       sum += l;
       squares += l * l;

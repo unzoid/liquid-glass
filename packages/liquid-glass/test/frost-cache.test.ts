@@ -1,5 +1,12 @@
 import { expect, test } from "vite-plus/test";
-import { FrostCache, frostCell, frostReach, gaussianWeights, uncovered } from "../src/render/frost";
+import {
+  FrostCache,
+  frostCell,
+  frostReach,
+  gaussianLinearKernel,
+  gaussianWeights,
+  uncovered,
+} from "../src/render/frost";
 import { joinExact, withPainted, type Box } from "../src/render/rect";
 import { recordingGl } from "./gl-stub";
 
@@ -99,7 +106,7 @@ test("frost batches by target and downsamples overlapping kernels once without f
   cache.ensure("page", source("b"), 8, 1.4, [left, right], VIEW);
   expect(recording.named("bindFramebuffer")).toHaveLength(3);
   // Source pixels changed, but both programs still hold their kernel parameters.
-  expect(recording.named("uniform1fv")).toHaveLength(0);
+  expect(recording.named("uniform2fv")).toHaveLength(0);
   expect(recording.named("uniform1i")).toHaveLength(0);
   expect(recording.named("uniform1f")).toHaveLength(0);
   expect(passes()).toEqual([
@@ -161,10 +168,15 @@ test("the blur's weights are worked out once per frost, as the shader did per pi
   const { recording, cache, source } = setup();
   cache.ensure("page", source("a"), 8, 1.4, [[100, 100, 200, 150]], VIEW);
   const upload = recording
-    .named("uniform1fv")
-    .find((call) => recording.uniformName(call.args[0]) === "uWeights");
+    .named("uniform2fv")
+    .find((call) => recording.uniformName(call.args[0]) === "uKernel");
+  const center = recording
+    .named("uniform1f")
+    .find((call) => recording.uniformName(call.args[0]) === "uCenterWeight");
+  const kernel = gaussianLinearKernel(8 / 3.2, 7);
+  expect(upload?.args[1]).toEqual(kernel.kernel);
+  expect(center?.args[1]).toBeCloseTo(kernel.center, 6);
   const weights = gaussianWeights(8 / 3.2);
-  expect(upload?.args[1]).toEqual(weights);
   for (let tap = 1; tap <= 16; tap += 1)
     expect(weights[tap - 1]).toBeCloseTo(Math.exp((-0.5 * tap * tap) / 6.25), 6);
 });

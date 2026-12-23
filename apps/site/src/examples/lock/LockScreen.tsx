@@ -11,12 +11,13 @@ import {
   GlassSlider,
   GlassSurface,
 } from "@moerat/liquid-glass/react";
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, PointerEvent } from "react";
 import { flushSync } from "react-dom";
 import { SCREEN } from "../frames";
+import { usePresence } from "../presence";
 import { createStage, createTracker, project, rubber, springCss } from "../spring";
-import type { SpringSpec } from "../spring";
+import type { Look, SpringSpec } from "../spring";
 import {
   CameraFillGlyph,
   CheckGlyph,
@@ -43,18 +44,34 @@ const STYLE = { "--move": SPRING.easing, "--move-t": SPRING.duration } as CSSPro
 
 const mix = (a: number, b: number, t: number) => a + (b - a) * t;
 
-function useNow() {
-  const [now, setNow] = useState(() => new Date());
-  useEffect(() => {
-    const id = window.setInterval(() => setNow(new Date()), 5000);
-    return () => window.clearInterval(id);
-  }, []);
+function formatNow(now: Date) {
   return {
     time: now.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" }).slice(0, -3),
     date: now
       .toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" })
       .replace(",", ""),
   };
+}
+
+function useNow() {
+  const [clock, setClock] = useState(() => formatNow(new Date()));
+  useEffect(() => {
+    let timer = 0;
+    const schedule = () => {
+      const now = new Date();
+      const msToMinute = (60 - now.getSeconds()) * 1000 - now.getMilliseconds() + 50;
+      timer = window.setTimeout(() => {
+        const next = formatNow(new Date());
+        setClock((prev) =>
+          prev.time === next.time && prev.date === next.date ? prev : next,
+        );
+        schedule();
+      }, msToMinute);
+    };
+    schedule();
+    return () => window.clearTimeout(timer);
+  }, []);
+  return clock;
 }
 
 export default function LockScreen() {
@@ -98,17 +115,24 @@ export default function LockScreen() {
       const scale = mix(small, 1, open) * press;
       const y = mix(top + (height - 128 - top) / 2 - height / 2, 0, open);
       const step = mix(width * small + 24.5, width + 60, Math.max(0, open));
-      return ([...(track.current?.children ?? [])] as HTMLElement[]).map((node, i) => {
+      const children = track.current?.children;
+      if (!children) return [];
+      const out: (readonly [HTMLElement, Look])[] = [];
+      const cull = width * 1.5;
+      for (let i = 0; i < children.length; i++) {
+        const child = children[i];
+        if (!(child instanceof HTMLElement)) continue;
         const x = (i - at) * step;
         const raise = lift * Math.max(0, 1 - Math.abs(i - at));
-        return [
-          node,
+        out.push([
+          child,
           {
             transform: `translate3d(${x}px,${y - raise}px,0) scale(${scale})`,
-            visibility: Math.abs(x) > width * 1.5 ? "hidden" : "visible",
+            visibility: Math.abs(x) > cull ? "hidden" : "visible",
           },
-        ] as const;
-      });
+        ]);
+      }
+      return out;
     }),
   );
   useLayoutEffect(() => m.draw(), [m, cards, size]);
@@ -291,15 +315,30 @@ export default function LockScreen() {
   };
 
   const gallery = mode === "gallery";
-  const clock = clockFace(
-    time,
-    size.width / 2,
-    CLOCK_TOP,
-    card.height,
-    card.weight,
-    size.width - 62,
+  const trashLayer = usePresence(lifted, 500);
+  const cornersLayer = usePresence(mode === "lock", 260);
+  const editorLayer = usePresence(mode === "edit", 500);
+  const clock = useMemo(
+    () =>
+      editorLayer.mounted
+        ? clockFace(time, size.width / 2, CLOCK_TOP, card.height, card.weight, size.width - 62)
+        : null,
+    [editorLayer.mounted, time, size.width, card.height, card.weight],
   );
-  const stretch = useRef<{ id: number; y: number; from: number; k: number } | null>(null);
+  const stretch = useRef<{
+    id: number;
+    y: number;
+    from: number;
+    k: number;
+    pending: number | null;
+    raf: number;
+  } | null>(null);
+  useEffect(
+    () => () => {
+      if (stretch.current?.raf) cancelAnimationFrame(stretch.current.raf);
+    },
+    [],
+  );
 
   return (
     <GlassScene ref={root} className="lk" appearance="dark" data-mode={mode} style={STYLE}>
@@ -349,17 +388,19 @@ export default function LockScreen() {
         <p className="lk-name" key={card.key} data-covered={lifted || raised ? "" : undefined}>
           {card.wallpaper.name}
         </p>
-        <GlassButton
-          className="lk-trash"
-          radius="capsule"
-          tint="#ff453a"
-          aria-label={`Delete ${card.wallpaper.name}`}
-          data-shown={lifted ? "" : undefined}
-          inert={!lifted}
-          onClick={remove}
-        >
-          <TrashGlyph size={24} />
-        </GlassButton>
+        {trashLayer.mounted && (
+          <GlassButton
+            className="lk-trash"
+            radius="capsule"
+            tint="#ff453a"
+            aria-label={`Delete ${card.wallpaper.name}`}
+            data-shown={trashLayer.shown ? "" : undefined}
+            inert={!lifted}
+            onClick={remove}
+          >
+            <TrashGlyph size={24} />
+          </GlassButton>
+        )}
         <div className="lk-dots">
           {cards.map((one, i) => (
             <button
@@ -403,134 +444,160 @@ export default function LockScreen() {
         </div>
       </div>
 
-      <div
-        className="lk-corners"
-        data-shown={mode === "lock" ? "" : undefined}
-        inert={mode !== "lock"}
-      >
-        <GlassButton
-          radius="capsule"
-          aria-label="Flashlight"
-          aria-pressed={torch}
-          tint={torch ? "rgb(255 255 255 / .92)" : undefined}
-          onClick={() => setTorch(!torch)}
+      {cornersLayer.mounted && (
+        <div
+          className="lk-corners"
+          data-shown={cornersLayer.shown ? "" : undefined}
+          inert={mode !== "lock"}
         >
-          <span style={{ display: "flex", color: torch ? "#0a6cff" : undefined }}>
-            <TorchGlyph size={25} />
-          </span>
-        </GlassButton>
-        <GlassButton radius="capsule" aria-label="Camera">
-          <CameraFillGlyph size={27} />
-        </GlassButton>
-      </div>
-
-      <div
-        className="lk-editor"
-        data-shown={mode === "edit" ? "" : undefined}
-        inert={mode !== "edit"}
-      >
-        <span
-          className="lk-frame"
-          style={{ top: 78, left: size.width / 2 - 82, width: 164, height: 32 }}
-        />
-        <span
-          className="lk-frame lk-frame-clock"
-          style={{
-            top: CLOCK_TOP - 1,
-            left: clock.left - 14,
-            width: clock.width + 28,
-            height: card.height + 13,
-          }}
-        >
-          <span
-            className="lk-grip"
-            role="slider"
-            tabIndex={0}
-            aria-label="Clock height"
-            aria-orientation="vertical"
-            aria-valuemin={CLOCK.min}
-            aria-valuemax={CLOCK.max}
-            aria-valuenow={Math.round(card.height)}
-            onKeyDown={(event) => {
-              const by = event.key === "ArrowDown" ? 12 : event.key === "ArrowUp" ? -12 : 0;
-              if (!by) return;
-              event.preventDefault();
-              change({ height: Math.max(CLOCK.min, Math.min(CLOCK.max, card.height + by)) });
-            }}
-            onPointerDown={(event) => {
-              const el = root.current!;
-              event.currentTarget.setPointerCapture(event.pointerId);
-              stretch.current = {
-                id: event.pointerId,
-                y: event.clientY,
-                from: card.height,
-                k: el.offsetWidth / el.getBoundingClientRect().width,
-              };
-            }}
-            onPointerMove={(event) => {
-              const state = stretch.current;
-              if (!state || event.pointerId !== state.id) return;
-              const to = state.from + (event.clientY - state.y) * state.k;
-              change({ height: Math.max(CLOCK.min, Math.min(CLOCK.max, to)) });
-            }}
-            onPointerUp={() => (stretch.current = null)}
-            onPointerCancel={() => (stretch.current = null)}
-          />
-        </span>
-        <div className="lk-editor-top">
-          <GlassButton radius="capsule" aria-label="Cancel" onClick={cancel}>
-            <CloseGlyph size={23} />
-          </GlassButton>
           <GlassButton
             radius="capsule"
-            tint="#0a84ff"
-            aria-label="Done"
-            onClick={() => show("lock")}
+            aria-label="Flashlight"
+            aria-pressed={torch}
+            tint={torch ? "rgb(255 255 255 / .92)" : undefined}
+            onClick={() => setTorch(!torch)}
           >
-            <CheckGlyph size={24} />
+            <span style={{ display: "flex", color: torch ? "#0a6cff" : undefined }}>
+              <TorchGlyph size={25} />
+            </span>
+          </GlassButton>
+          <GlassButton radius="capsule" aria-label="Camera">
+            <CameraFillGlyph size={27} />
           </GlassButton>
         </div>
-        <GlassSurface className="lk-panel" radius={44} floating>
-          <GlassSegmented
-            kind="radio"
-            aria-label="Clock style"
-            value={card.style}
-            onValueChange={(style) => change({ style: style === "solid" ? "solid" : "glass" })}
+      )}
+
+      {editorLayer.mounted && clock && (
+        <div
+          className="lk-editor"
+          data-shown={editorLayer.shown ? "" : undefined}
+          inert={mode !== "edit"}
+        >
+          <span
+            className="lk-frame"
+            style={{ top: 78, left: size.width / 2 - 82, width: 164, height: 32 }}
+          />
+          <span
+            className="lk-frame lk-frame-clock"
+            style={{
+              top: CLOCK_TOP - 1,
+              left: clock.left - 14,
+              width: clock.width + 28,
+              height: card.height + 13,
+            }}
           >
-            <GlassSegmentedItem value="glass">Glass</GlassSegmentedItem>
-            <GlassSegmentedItem value="solid">Solid</GlassSegmentedItem>
-          </GlassSegmented>
-          <label className="lk-weight">
-            <span>Weight</span>
-            <GlassSlider
-              aria-label="Clock weight"
-              min={12}
-              max={28}
-              step={0}
-              value={card.weight}
-              onValueChange={(weight) => change({ weight })}
-              tint="#fff"
+            <span
+              className="lk-grip"
+              role="slider"
+              tabIndex={0}
+              aria-label="Clock height"
+              aria-orientation="vertical"
+              aria-valuemin={CLOCK.min}
+              aria-valuemax={CLOCK.max}
+              aria-valuenow={Math.round(card.height)}
+              onKeyDown={(event) => {
+                const by = event.key === "ArrowDown" ? 12 : event.key === "ArrowUp" ? -12 : 0;
+                if (!by) return;
+                event.preventDefault();
+                change({ height: Math.max(CLOCK.min, Math.min(CLOCK.max, card.height + by)) });
+              }}
+              onPointerDown={(event) => {
+                const el = root.current!;
+                event.currentTarget.setPointerCapture(event.pointerId);
+                stretch.current = {
+                  id: event.pointerId,
+                  y: event.clientY,
+                  from: card.height,
+                  k: el.offsetWidth / el.getBoundingClientRect().width,
+                  pending: null,
+                  raf: 0,
+                };
+              }}
+              onPointerMove={(event) => {
+                const state = stretch.current;
+                if (!state || event.pointerId !== state.id) return;
+                const to = state.from + (event.clientY - state.y) * state.k;
+                state.pending = Math.max(CLOCK.min, Math.min(CLOCK.max, to));
+                if (!state.raf) {
+                  state.raf = requestAnimationFrame(() => {
+                    const current = stretch.current;
+                    if (!current || current.pending === null) return;
+                    const height = current.pending;
+                    current.pending = null;
+                    current.raf = 0;
+                    change({ height });
+                  });
+                }
+              }}
+              onPointerUp={() => {
+                const state = stretch.current;
+                if (state) {
+                  if (state.raf) cancelAnimationFrame(state.raf);
+                  if (state.pending !== null) change({ height: state.pending });
+                }
+                stretch.current = null;
+              }}
+              onPointerCancel={() => {
+                if (stretch.current?.raf) cancelAnimationFrame(stretch.current.raf);
+                stretch.current = null;
+              }}
             />
-          </label>
-          <div
-            className="lk-colors"
-            role="group"
-            aria-label="Clock color"
-            data-off={card.style === "glass" ? "" : undefined}
-          >
-            {COLORS.map((color) => (
-              <button
-                key={color}
-                type="button"
-                aria-label={color}
-                aria-pressed={card.style === "solid" && card.color === color}
-                style={{ backgroundColor: color }}
-                onClick={() => change({ color, style: "solid" })}
-              />
-            ))}
+          </span>
+          <div className="lk-editor-top">
+            <GlassButton radius="capsule" aria-label="Cancel" onClick={cancel}>
+              <CloseGlyph size={23} />
+            </GlassButton>
+            <GlassButton
+              radius="capsule"
+              tint="#0a84ff"
+              aria-label="Done"
+              onClick={() => show("lock")}
+            >
+              <CheckGlyph size={24} />
+            </GlassButton>
           </div>
-        </GlassSurface>
-      </div>
+          <GlassSurface className="lk-panel" radius={44} floating>
+            <GlassSegmented
+              kind="radio"
+              aria-label="Clock style"
+              value={card.style}
+              onValueChange={(style) => change({ style: style === "solid" ? "solid" : "glass" })}
+            >
+              <GlassSegmentedItem value="glass">Glass</GlassSegmentedItem>
+              <GlassSegmentedItem value="solid">Solid</GlassSegmentedItem>
+            </GlassSegmented>
+            <label className="lk-weight">
+              <span>Weight</span>
+              <GlassSlider
+                aria-label="Clock weight"
+                min={12}
+                max={28}
+                step={0}
+                value={card.weight}
+                onValueChange={(weight) => change({ weight })}
+                tint="#fff"
+              />
+            </label>
+            <div
+              className="lk-colors"
+              role="group"
+              aria-label="Clock color"
+              data-off={card.style === "glass" ? "" : undefined}
+            >
+              {COLORS.map((color) => (
+                <button
+                  key={color}
+                  type="button"
+                  aria-label={color}
+                  aria-pressed={card.style === "solid" && card.color === color}
+                  style={{ backgroundColor: color }}
+                  onClick={() => change({ color, style: "solid" })}
+                />
+              ))}
+            </div>
+          </GlassSurface>
+        </div>
+      )}
 
       <div className="lk-status" data-shown={mode === "lock" ? "" : undefined}>
         <span className="lk-lock">

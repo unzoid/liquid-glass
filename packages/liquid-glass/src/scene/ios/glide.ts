@@ -118,13 +118,19 @@ function readSample(style: GlideStyle, keys: readonly (keyof GlideStyle)[]) {
   const values: number[] = [];
   const slacks: number[] = [];
   let shape = "";
-  for (const key of keys) {
-    const text = shownBy(style, key);
-    shape += `${text.replace(numbers, "#")};`;
-    for (const [, value, unit] of text.matchAll(numbers)) {
-      values.push(Number(value));
-      slacks.push(unit === "px" ? slack.px : slack.number);
+  for (let k = 0; k < keys.length; k += 1) {
+    const text = shownBy(style, keys[k]!);
+    numbers.lastIndex = 0;
+    let last = 0;
+    let match = numbers.exec(text);
+    while (match !== null) {
+      shape += `${text.slice(last, match.index)}#`;
+      values.push(Number(match[1]));
+      slacks.push(match[2] === "px" ? slack.px : slack.number);
+      last = numbers.lastIndex;
+      match = numbers.exec(text);
     }
+    shape += `${text.slice(last)};`;
   }
   return { values, slacks, shape };
 }
@@ -136,27 +142,40 @@ function readSample(style: GlideStyle, keys: readonly (keyof GlideStyle)[]) {
  * ticks of a spring are worth thinning.
  */
 function thin(samples: readonly Sample[], keys: readonly (keyof GlideStyle)[]): Sample[] {
-  const read = samples.map((sample) => readSample(sample.style, keys));
-  const straight = (from: number, to: number): boolean => {
+  const count = samples.length;
+  const read: ReturnType<typeof readSample>[] = [];
+  for (let i = 0; i < count; i += 1) read.push(readSample(samples[i]!.style, keys));
+  const kept: Sample[] = [samples[0]!];
+  for (let from = 0; from < count - 1;) {
     const a = read[from]!;
-    const b = read[to]!;
-    if (a.shape !== b.shape) return false;
-    const span = samples[to]!.at - samples[from]!.at;
-    for (let i = from + 1; i < to; i += 1) {
-      const { values, shape } = read[i]!;
-      if (shape !== a.shape) return false;
-      const t = (samples[i]!.at - samples[from]!.at) / span;
-      for (let n = 0; n < values.length; n += 1) {
-        const line = a.values[n]! + (b.values[n]! - a.values[n]!) * t;
-        if (Math.abs(values[n]! - line) > a.slacks[n]!) return false;
-      }
-    }
-    return true;
-  };
-  const kept = [samples[0]!];
-  for (let from = 0; from < samples.length - 1;) {
+    const fromAt = samples[from]!.at;
+    const aVals = a.values;
+    const aSlacks = a.slacks;
+    const valCount = aVals.length;
     let to = from + 1;
-    while (to + 1 < samples.length && straight(from, to + 1)) to += 1;
+    // Track how far from `from` shapes match `a.shape`, so inner loops don't re-verify shapes.
+    while (to + 1 < count) {
+      const nextTo = to + 1;
+      const b = read[nextTo]!;
+      if (b.shape !== a.shape || read[to]!.shape !== a.shape) break;
+      const span = samples[nextTo]!.at - fromAt;
+      const bVals = b.values;
+      let ok = true;
+      for (let i = from + 1; i < nextTo; i += 1) {
+        const vals = read[i]!.values;
+        const t = (samples[i]!.at - fromAt) / span;
+        for (let n = 0; n < valCount; n += 1) {
+          const line = aVals[n]! + (bVals[n]! - aVals[n]!) * t;
+          if (Math.abs(vals[n]! - line) > aSlacks[n]!) {
+            ok = false;
+            break;
+          }
+        }
+        if (!ok) break;
+      }
+      if (!ok) break;
+      to = nextTo;
+    }
     kept.push(samples[to]!);
     from = to;
   }
@@ -169,21 +188,37 @@ const shownBy = (style: GlideStyle, key: keyof GlideStyle): string =>
 
 /** The keyframes that play `samples` back, or null when they hold one value throughout. */
 export function glideKeyframes(samples: readonly Sample[]): Keyframe[] | null {
-  const first = samples[0];
-  const last = samples.at(-1);
-  if (!first || !last || !(last.at > first.at)) return null;
-  const varying = properties.filter(
-    (key) =>
-      first.style[key] !== undefined &&
-      samples.some((s) => shownBy(s.style, key) !== shownBy(first.style, key)),
-  );
+  const count = samples.length;
+  if (count < 2) return null;
+  const first = samples[0]!;
+  const last = samples[count - 1]!;
+  if (!(last.at > first.at)) return null;
+  const varying: (keyof GlideStyle)[] = [];
+  for (let p = 0; p < properties.length; p += 1) {
+    const key = properties[p]!;
+    if (first.style[key] === undefined) continue;
+    const initial = shownBy(first.style, key);
+    for (let i = 1; i < count; i += 1) {
+      if (shownBy(samples[i]!.style, key) !== initial) {
+        varying.push(key);
+        break;
+      }
+    }
+  }
   if (!varying.length) return null;
   const span = last.at - first.at;
-  return thin(samples, varying).map((s) => {
+  const thinned = thin(samples, varying);
+  const frames: Keyframe[] = [];
+  for (let i = 0; i < thinned.length; i += 1) {
+    const s = thinned[i]!;
     const frame: Keyframe = { offset: (s.at - first.at) / span };
-    for (const key of varying) frame[key] = shownBy(s.style, key);
-    return frame;
-  });
+    for (let v = 0; v < varying.length; v += 1) {
+      const key = varying[v]!;
+      frame[key] = shownBy(s.style, key);
+    }
+    frames.push(frame);
+  }
+  return frames;
 }
 
 /** `view` is the window of an iOS page (where `GestureEvent` exists). */
@@ -288,10 +323,16 @@ export function createGlide(view: Window, settled?: (element: HTMLElement) => vo
         if (track) drop(element, track);
         return;
       }
-      const before: Mutable<GlideStyle> | null = track ? null : { ...style };
-      if (before)
-        for (const key of properties)
-          if (before[key] !== undefined) before[key] = element.style[key];
+      // Only capture prior inline styles when starting a brand-new playback track.
+      let before: Mutable<GlideStyle> | null = null;
+      if (!track && !destroyed && !fast && plan) {
+        before = { ...style };
+        const elStyle = element.style;
+        if (before.transform !== undefined) before.transform = elStyle.transform;
+        if (before.opacity !== undefined) before.opacity = elStyle.opacity;
+        if (before.translate !== undefined) before.translate = elStyle.translate;
+        if (before.scale !== undefined) before.scale = elStyle.scale;
+      }
       writeInline(element, style);
       if (destroyed) return;
       // Keeps the rendering updates timed while fast, so playback returns if they slow down.

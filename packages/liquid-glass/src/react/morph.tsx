@@ -37,24 +37,38 @@ export function GlassMorph({
   const draw = (progress: number, ahead?: Ahead<number>) => {
     const root = host.current;
     if (!root) return;
-    morphScale.set(root, pieceScale(progress));
-    for (const [i, { piece, x, y }] of offsets.current.entries()) {
-      const poseAt = (p: number) => ({
-        x: x * (1 - p),
-        y: y * (1 - p),
-        scale: i === 0 ? 1 : pieceScale(p),
-      });
-      const styleAt = (p: number) => {
-        const pose = poseAt(p);
-        const fade = Math.max(0, Math.min(1, (p - 0.25) * 2));
-        return {
-          transform: `translate(${pose.x}px,${pose.y}px) scale(${pose.scale})`,
-          opacity: i === 0 ? "1" : String(fade * fade * (3 - 2 * fade)),
-        };
-      };
-      if (scene?.controllers) morphPose.set(piece, poseAt(progress));
-      else morphPose.delete(piece);
-      glideStyle(scene, piece, styleAt(progress), ahead?.plan(styleAt));
+    const scale = pieceScale(progress);
+    const remaining = 1 - progress;
+    const fade = Math.max(0, Math.min(1, (progress - 0.25) * 2));
+    const fadeOpacity = String(fade * fade * (3 - 2 * fade));
+    const controllers = !!scene?.controllers;
+    morphScale.set(root, scale);
+    const list = offsets.current;
+    for (let i = 0; i < list.length; i += 1) {
+      const { piece, x, y } = list[i]!;
+      const px = x * remaining;
+      const py = y * remaining;
+      const ps = i === 0 ? 1 : scale;
+      if (controllers) morphPose.set(piece, { x: px, y: py, scale: ps });
+      else if (morphPose.has(piece)) morphPose.delete(piece);
+      const plan = ahead
+        ? ahead.plan((p) => {
+            const f = Math.max(0, Math.min(1, (p - 0.25) * 2));
+            return {
+              transform: `translate(${x * (1 - p)}px,${y * (1 - p)}px) scale(${i === 0 ? 1 : pieceScale(p)})`,
+              opacity: i === 0 ? "1" : String(f * f * (3 - 2 * f)),
+            };
+          })
+        : undefined;
+      glideStyle(
+        scene,
+        piece,
+        {
+          transform: `translate(${px}px,${py}px) scale(${ps})`,
+          opacity: i === 0 ? "1" : fadeOpacity,
+        },
+        plan,
+      );
     }
   };
   const spring = useGlassTransition(expanded, expanded, draw, {
@@ -62,29 +76,61 @@ export function GlassMorph({
     openDamping: 0.91,
     closeResponse: 0.42,
   });
+  const drawRef = useRef(draw);
+  useIsomorphicLayoutEffect(() => {
+    drawRef.current = draw;
+  });
+  const observerRef = useRef<ResizeObserver | null>(null);
+  const observedPieces = useRef<HTMLElement[]>([]);
+  const layoutConfig = useRef({ gap, orientation, scene });
   useIsomorphicLayoutEffect(() => {
     const root = host.current;
     if (!root) return;
-    const pieces = root.querySelectorAll<HTMLElement>(":scope > [data-lg-piece]");
+    const pieces = Array.from(root.querySelectorAll<HTMLElement>(":scope > [data-lg-piece]"));
+    const prev = observedPieces.current;
+    const samePieces =
+      prev.length === pieces.length && pieces.every((piece, i) => prev[i] === piece);
+    const sameLayout =
+      layoutConfig.current.gap === gap &&
+      layoutConfig.current.orientation === orientation &&
+      layoutConfig.current.scene === scene;
     const layout = () => {
       // Measure the resting layout together; transforms never change these offsets.
       const x = root.clientWidth / 2,
         y = root.clientHeight / 2;
-      offsets.current = Array.from(pieces, (piece) => ({
+      offsets.current = observedPieces.current.map((piece) => ({
         piece,
         x: x - piece.offsetLeft - piece.offsetWidth / 2,
         y: y - piece.offsetTop - piece.offsetHeight / 2,
       }));
-      draw(spring.current.value);
-      scene?.requestFrame();
+      drawRef.current(spring.current.value);
+      layoutConfig.current.scene?.requestFrame();
     };
-    layout();
-    if (typeof ResizeObserver === "undefined") return;
-    const resize = new ResizeObserver(layout);
-    resize.observe(root);
-    for (const item of pieces) resize.observe(item);
-    return () => resize.disconnect();
+    if (!samePieces || !sameLayout || !observerRef.current) {
+      observedPieces.current = pieces;
+      layoutConfig.current = { gap, orientation, scene };
+      layout();
+      if (typeof ResizeObserver !== "undefined") {
+        if (!observerRef.current) {
+          observerRef.current = new ResizeObserver(layout);
+          observerRef.current.observe(root);
+        }
+        if (!samePieces) {
+          observerRef.current.disconnect();
+          observerRef.current.observe(root);
+          for (let i = 0; i < pieces.length; i += 1) observerRef.current.observe(pieces[i]!);
+        }
+      }
+    }
   }, [children, gap, orientation, scene, spring]);
+  useIsomorphicLayoutEffect(
+    () => () => {
+      observerRef.current?.disconnect();
+      observerRef.current = null;
+      observedPieces.current = [];
+    },
+    [],
+  );
   return (
     <GlassGroup
       {...props}

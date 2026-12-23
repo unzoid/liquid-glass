@@ -9,15 +9,21 @@ export function backdropMargin(shape: Shape): number {
   const magnify = Math.max(shape.magnify, 0.05);
   const overshoot = magnify < 1 ? (1 / magnify - 1) * Math.max(r.width, r.height) * 0.5 : 0;
   // Conservative bounds for outward bend and dispersion on either shoulder.
-  const size = Math.min(r.width, r.height);
-  const expansion = shape.expansion ?? shape.lift;
+  const role = shape.role;
   let bend = 0;
-  if (shape.role === "body") bend = Math.max(REFLECTION_REACH, 0.25 * size);
-  if (shape.role === "thumb") bend = Math.abs(50 - 41 * expansion) * shape.lift;
-  if (shape.role === "lens")
+  if (role === "body") {
+    const size = Math.min(r.width, r.height);
+    bend = Math.max(REFLECTION_REACH, 0.25 * size);
+  } else if (role === "thumb") {
+    const expansion = shape.expansion ?? shape.lift;
+    bend = Math.abs(50 - 41 * expansion) * shape.lift;
+  } else if (role === "lens") {
+    const size = Math.min(r.width, r.height);
+    const expansion = shape.expansion ?? shape.lift;
     bend = shape.selectionLens
       ? (9 * Math.abs(expansion) + size / 19) * shape.lift
       : (0.055 + 0.046) * size * shape.lift;
+  }
   return 4 + overshoot + bend;
 }
 
@@ -37,11 +43,16 @@ export function shapesOverhang(
 ): { x: number; y: number } {
   let x = 0;
   let y = 0;
-  for (const { rect, role, lift } of shapes)
-    if (role !== "pill") {
-      const past = 3 + (role !== "body" && lift > 0 ? lensReach({ rect, role }) : 0);
-      x = Math.max(x, past - rect.x, rect.x + rect.width + past - size.width);
-      y = Math.max(y, past - rect.y, rect.y + rect.height + past - size.height);
-    }
+  const sw = size.width;
+  const sh = size.height;
+  for (let i = 0; i < shapes.length; i += 1) {
+    const shape = shapes[i]!;
+    const role = shape.role;
+    if (role === "pill") continue;
+    const rect = shape.rect;
+    const past = 3 + (role !== "body" && shape.lift > 0 ? lensReach(shape) : 0);
+    x = Math.max(x, past - rect.x, rect.x + rect.width + past - sw);
+    y = Math.max(y, past - rect.y, rect.y + rect.height + past - sh);
+  }
   return { x, y };
 }

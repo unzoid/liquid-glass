@@ -9,6 +9,7 @@ import {
   deleteTarget,
   finishProgram,
   drawState,
+  invalidateColor,
   type GL,
   linkDone,
   type PendingProgram,
@@ -402,12 +403,14 @@ function changed(held: Float32Array, data: Float32Array, count: number): boolean
 }
 
 export class GlassPass {
-  private readonly programs: (GlassProgram | null)[] = new Array<GlassProgram | null>(
-    VARIANT_COUNT,
-  ).fill(null);
-  private readonly pending: (PendingProgram | null)[] = new Array<PendingProgram | null>(
-    VARIANT_COUNT,
-  ).fill(null);
+  private readonly programs: (GlassProgram | null)[] = Array.from(
+    { length: VARIANT_COUNT },
+    () => null,
+  );
+  private readonly pending: (PendingProgram | null)[] = Array.from(
+    { length: VARIANT_COUNT },
+    () => null,
+  );
   /**
    * Why a variant linked ahead of use failed. Kept until a frame draws with it, which reports it
    * then, as one that linked on first use would: one the scene never draws breaks nothing.
@@ -420,6 +423,8 @@ export class GlassPass {
   private readonly tint = new Float32Array(MAX_SHAPES * 4);
   private readonly light = new Float32Array(MAX_SHAPES);
   private readonly smoothing = new Float32Array(MAX_SHAPES);
+  private readonly tabScissor: [number, number, number, number] = [0, 0, 0, 0];
+  private readonly tabFragToLocal: [number, number, number, number] = [0, 0, 0, 0];
   readonly empty: WebGLTexture;
   private bar: Target | null = null;
   /** Whether links run in the background (`KHR_parallel_shader_compile`) and can be watched. */
@@ -450,9 +455,9 @@ export class GlassPass {
     const u = uniforms(gl, program, UNIFORMS);
     // The samplers' units never change.
     drawState(gl).use(program);
-    gl.uniform1i(u.uBackdrop, UNIT_BACKDROP);
-    gl.uniform1i(u.uFrost, UNIT_FROST);
-    gl.uniform1i(u.uLabels, UNIT_LABELS);
+    if (u.uBackdrop) gl.uniform1i(u.uBackdrop, UNIT_BACKDROP);
+    if (u.uFrost) gl.uniform1i(u.uFrost, UNIT_FROST);
+    if (u.uLabels) gl.uniform1i(u.uLabels, UNIT_LABELS);
     if (u.uBar) gl.uniform1i(u.uBar, UNIT_BAR);
     return { program, u, held: unknownUniforms() };
   }
@@ -620,28 +625,40 @@ export class GlassPass {
       deleteTarget(gl, this.bar);
       this.bar = createTarget(gl, w, h);
     }
+    const tabScissor = this.tabScissor;
+    tabScissor[0] = 0;
+    tabScissor[1] = 0;
+    tabScissor[2] = width;
+    tabScissor[3] = height;
+    const tabFragToLocal = this.tabFragToLocal;
+    tabFragToLocal[0] = sx;
+    tabFragToLocal[1] = sy;
+    tabFragToLocal[2] = ox + x * sx;
+    tabFragToLocal[3] = oy + y * sy;
+    const state = drawState(gl);
+    state.framebuffer(this.bar.framebuffer);
+    invalidateColor(gl);
     this.drawGlass({
       ...d,
       framebuffer: this.bar.framebuffer,
       targetWidth: this.bar.width,
       targetHeight: this.bar.height,
-      scissor: [0, 0, width, height],
-      fragToLocal: [sx, sy, ox + x * sx, oy + y * sy],
+      scissor: tabScissor,
+      fragToLocal: tabFragToLocal,
       blend: false,
       opacity: 1,
       cast: false,
     });
     const pass = this.programFor(GlassVariant.TabDispersion);
     this.bind(d, pass);
-    const state = drawState(gl);
     state.texture(UNIT_BAR, this.bar.texture);
     state.uniform2f(pass.u.uOrigin, x, y);
     // Reuse the exact corner geometry packed by drawGlass for the moving selection.
     const index = d.set.bodyEnd;
-    gl.uniform4fv(pass.u.uBox, this.box, index * 4, 4);
-    gl.uniform4fv(pass.u.uRadii, this.radii, index * 4, 4);
-    gl.uniform4fv(pass.u.uSplits, this.splits, index * 4, 4);
-    gl.uniform1fv(pass.u.uSmoothing, this.smoothing, index, 1);
+    if (pass.u.uBox) gl.uniform4fv(pass.u.uBox, this.box, index * 4, 4);
+    if (pass.u.uRadii) gl.uniform4fv(pass.u.uRadii, this.radii, index * 4, 4);
+    if (pass.u.uSplits) gl.uniform4fv(pass.u.uSplits, this.splits, index * 4, 4);
+    if (pass.u.uSmoothing) gl.uniform1fv(pass.u.uSmoothing, this.smoothing, index, 1);
     this.setLighting(pass.u, d.surface.material);
     state.uniform1i(pass.u.uSegment, lens.selectionLens === "segment" ? 1 : 0);
     state.uniform1f(pass.u.uLift, lift);
@@ -649,9 +666,9 @@ export class GlassPass {
     state.uniform1f(pass.u.uCast, shadow ? shadow.color[3] * this.shape[2]! : 0);
     if (shadow) {
       this.setShadow(pass.u, shadow);
-      gl.uniform4fv(pass.u.uCastBox, this.box, 0, 4);
-      gl.uniform4fv(pass.u.uCastRadii, this.radii, 0, 4);
-      gl.uniform4fv(pass.u.uCastSplits, this.splits, 0, 4);
+      if (pass.u.uCastBox) gl.uniform4fv(pass.u.uCastBox, this.box, 0, 4);
+      if (pass.u.uCastRadii) gl.uniform4fv(pass.u.uCastRadii, this.radii, 0, 4);
+      if (pass.u.uCastSplits) gl.uniform4fv(pass.u.uCastSplits, this.splits, 0, 4);
       state.uniform1f(pass.u.uCastSmoothing, this.smoothing[0]!);
     }
     state.uniform1f(pass.u.uOpacity, Math.min(1, Math.max(0, d.opacity)));
@@ -774,12 +791,14 @@ export class GlassPass {
     }
     const o = candidate * 4;
     const r = Math.max(this.radii[o]!, this.radii[o + 1]!, this.radii[o + 2]!, this.radii[o + 3]!);
-    this.gl.uniform2f(u.uInterior, candidate, Math.max(inset, r));
+    if (u.uInterior) this.gl.uniform2f(u.uInterior, candidate, Math.max(inset, r));
     // Outside all boxes each fold can bring the contour at most k/4 closer.
     // Shadows still depend on the *unshifted* field's alpha. Invert the
     // bounds to disable the shortcut when that alpha may vary.
-    if (opaque) this.gl.uniform4f(u.uBodyBounds, left - pad, top - pad, right + pad, bottom + pad);
-    else this.gl.uniform4f(u.uBodyBounds, 0, 0, -1, -1);
+    if (u.uBodyBounds) {
+      if (opaque) this.gl.uniform4f(u.uBodyBounds, left - pad, top - pad, right + pad, bottom + pad);
+      else this.gl.uniform4f(u.uBodyBounds, 0, 0, -1, -1);
+    }
   }
 
   private drawGlass(d: GlassDraw, glass = this.programFor(this.variant(d.set)), face?: Box): void {
@@ -789,12 +808,10 @@ export class GlassPass {
     this.bind(d, glass);
     const { u, held } = glass;
     const state = drawState(gl);
-    const frost = d.frost?.texture ?? this.empty;
-    state.texture(UNIT_FROST, frost);
+    if (u.uFrost) state.texture(UNIT_FROST, d.frost?.texture ?? this.empty);
     state.uniform1i(u.uFrosted, d.frost ? 1 : 0);
     if (d.frost) state.uniform1f(u.uInvFrostGamma, 1 / d.frost.gamma);
-    const labels = d.labels?.texture ?? this.empty;
-    state.texture(UNIT_LABELS, labels);
+    if (u.uLabels) state.texture(UNIT_LABELS, d.labels?.texture ?? this.empty);
     const bar = set.shapes[0];
     const accent = d.labels && bar?.selectionColor;
     const labeled = accent ? 2 : d.labels ? 1 : bar?.selectionColor ? -1 : 0;
@@ -875,21 +892,22 @@ export class GlassPass {
       const radiiChanged = changed(held.radii, radii, count * 4);
       const splitsChanged = changed(held.splits, splits, count * 4);
       const shapesChanged = changed(held.shape, shapeData, count * 4);
-      if (boxesChanged) gl.uniform4fv(u.uBox, box, 0, count * 4);
-      if (radiiChanged) gl.uniform4fv(u.uRadii, radii, 0, count * 4);
-      if (splitsChanged) gl.uniform4fv(u.uSplits, splits, 0, count * 4);
-      if (shapesChanged) gl.uniform4fv(u.uShape, shapeData, 0, count * 4);
+      if (boxesChanged && u.uBox) gl.uniform4fv(u.uBox, box, 0, count * 4);
+      if (radiiChanged && u.uRadii) gl.uniform4fv(u.uRadii, radii, 0, count * 4);
+      if (splitsChanged && u.uSplits) gl.uniform4fv(u.uSplits, splits, 0, count * 4);
+      if (shapesChanged && u.uShape) gl.uniform4fv(u.uShape, shapeData, 0, count * 4);
       if (
-        u.uInterior &&
+        (u.uInterior || u.uBodyBounds) &&
         (set.bodyEnd > 1 ||
           (set.bodyEnd === 1 && glass === this.programs[GlassVariant.Extended])) &&
         (bodiesChanged || boxesChanged || radiiChanged || splitsChanged || shapesChanged)
       )
         this.setBodyBounds(u, set.bodyEnd);
-      if (changed(held.tint, tint, count * 4)) gl.uniform4fv(u.uShapeTint, tint, 0, count * 4);
-      if (changed(held.light, this.light, count))
+      if (changed(held.tint, tint, count * 4) && u.uShapeTint)
+        gl.uniform4fv(u.uShapeTint, tint, 0, count * 4);
+      if (changed(held.light, this.light, count) && u.uShapeLight)
         gl.uniform1fv(u.uShapeLight, this.light, 0, count);
-      if (changed(held.smoothing, this.smoothing, count))
+      if (changed(held.smoothing, this.smoothing, count) && u.uSmoothing)
         gl.uniform1fv(u.uSmoothing, this.smoothing, 0, count);
     }
 

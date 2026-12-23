@@ -20,6 +20,8 @@ const IDLE_COUNT = 512;
 
 export class BitmapStore {
   private readonly byKey = new Map<string, Resource>();
+  /** Ready raster image resources indexed by URL (`src`), for scale-animation reuse. */
+  private readonly imagesBySrc = new Map<string, Set<Resource>>();
   /** Unused, ready resources that took a decode to make, in least-recently-used order. */
   private readonly idle = new Set<Resource>();
   /** Unused, ready resources drawn synchronously, in least-recently-used order. */
@@ -42,6 +44,36 @@ export class BitmapStore {
     const resource = this.byKey.get(key);
     if (resource) this.wake(resource);
     return resource;
+  }
+
+  /**
+   * Find an already-ready `img|` resource for `src` whose dimensions cover `(minWidth, minHeight)`
+   * within `maxFactor`, choosing the smallest matching bitmap and waking it from the idle pool.
+   */
+  findReadyImage(
+    src: string,
+    minWidth: number,
+    minHeight: number,
+    maxFactor: number,
+  ): Resource | undefined {
+    const set = this.imagesBySrc.get(src);
+    if (!set) return undefined;
+    const maxW = minWidth * maxFactor;
+    const maxH = minHeight * maxFactor;
+    let best: Resource | undefined;
+    let bestArea = Number.POSITIVE_INFINITY;
+    for (const res of set) {
+      if (res.state !== "ready") continue;
+      if (res.width < minWidth || res.height < minHeight) continue;
+      if (res.width > maxW || res.height > maxH) continue;
+      const area = res.width * res.height;
+      if (area < bestArea) {
+        best = res;
+        bestArea = area;
+      }
+    }
+    if (best) this.wake(best);
+    return best;
   }
 
   /** Take a resource out of the idle lists, if it is in one. */
@@ -123,12 +155,28 @@ export class BitmapStore {
   }
 
   private ready(resource: Resource, image: ImageBitmap): void {
+    const inIdle = this.idle.has(resource) || this.idleDrawn.has(resource);
+    if (inIdle) this.idlePixels -= resource.width * resource.height;
     resource.state = "ready";
     resource.width = image.width;
     resource.height = image.height;
+    if (inIdle) this.idlePixels += resource.width * resource.height;
     const previous = this.uploads.get(resource.bitmap);
     if (previous && previous !== image) previous.close();
     this.uploads.set(resource.bitmap, image);
+    if (!resource.owned && resource.key.startsWith("img|")) {
+      const sep = resource.key.indexOf("|", 4);
+      if (sep > 4) {
+        const src = resource.key.slice(sep + 1);
+        let set = this.imagesBySrc.get(src);
+        if (!set) {
+          set = new Set();
+          this.imagesBySrc.set(src, set);
+        }
+        set.add(resource);
+      }
+    }
+    if (inIdle) this.trim(IDLE_PIXELS, IDLE_COUNT);
   }
 
   private fail(resource: Resource): void {
@@ -162,13 +210,18 @@ export class BitmapStore {
 
   /** Release unused bitmaps down to a budget, the synchronously drawn ones first. */
   trim(pixels: number, count: number): void {
-    for (const list of [this.idleDrawn, this.idle]) {
-      for (const resource of list) {
-        if (this.idlePixels <= pixels && this.idle.size + this.idleDrawn.size <= count) return;
-        list.delete(resource);
-        this.idlePixels -= resource.width * resource.height;
-        this.free(resource);
-      }
+    if (this.idlePixels <= pixels && this.idle.size + this.idleDrawn.size <= count) return;
+    for (const resource of this.idleDrawn) {
+      if (this.idlePixels <= pixels && this.idle.size + this.idleDrawn.size <= count) return;
+      this.idleDrawn.delete(resource);
+      this.idlePixels -= resource.width * resource.height;
+      this.free(resource);
+    }
+    for (const resource of this.idle) {
+      if (this.idlePixels <= pixels && this.idle.size + this.idleDrawn.size <= count) return;
+      this.idle.delete(resource);
+      this.idlePixels -= resource.width * resource.height;
+      this.free(resource);
     }
   }
 
@@ -179,6 +232,17 @@ export class BitmapStore {
 
   private free(resource: Resource): void {
     if (this.byKey.get(resource.key) === resource) this.byKey.delete(resource.key);
+    if (!resource.owned && resource.key.startsWith("img|")) {
+      const sep = resource.key.indexOf("|", 4);
+      if (sep > 4) {
+        const src = resource.key.slice(sep + 1);
+        const set = this.imagesBySrc.get(src);
+        if (set) {
+          set.delete(resource);
+          if (set.size === 0) this.imagesBySrc.delete(src);
+        }
+      }
+    }
     resource.waiting.clear();
     const pending = this.uploads.get(resource.bitmap);
     if (pending) {
@@ -202,7 +266,7 @@ export class BitmapStore {
       transfer.push(image);
       this.sent.add(id);
     }
-    this.uploads = new Map();
+    this.uploads.clear();
     const releases = this.releases;
     this.releases = [];
     return { bitmaps, transfer, releases };
@@ -213,6 +277,7 @@ export class BitmapStore {
     for (const image of this.uploads.values()) image.close();
     this.uploads.clear();
     this.byKey.clear();
+    this.imagesBySrc.clear();
     this.idle.clear();
     this.idleDrawn.clear();
   }

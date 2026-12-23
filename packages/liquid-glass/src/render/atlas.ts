@@ -91,6 +91,7 @@ export class Atlas {
     origin: WebGLUniformLocation | null;
     scratch: WebGLTexture;
     framebuffer: WebGLFramebuffer;
+    attached: WebGLTexture | null;
   } | null = null;
 
   constructor(private gl: GL) {
@@ -169,6 +170,7 @@ export class Atlas {
   /** Drop every scene bitmap and page while keeping the GL context's probe and premultiplier. */
   reset(): void {
     for (const page of this.pages) if (page) this.gl.deleteTexture(page.texture);
+    if (this.premultiplier) this.premultiplier.attached = null;
     for (const entry of this.entries.values()) entry.image.close();
     this.pages = [];
     this.entries.clear();
@@ -257,7 +259,12 @@ export class Atlas {
   }
 
   private sharedPages(): number {
-    return this.pages.filter((page) => page && !page.dedicated).length;
+    let count = 0;
+    for (let i = 0; i < this.pages.length; i += 1) {
+      const page = this.pages[i];
+      if (page && !page.dedicated) count += 1;
+    }
+    return count;
   }
 
   private addPage(width: number, height: number, dedicated: boolean): number {
@@ -280,6 +287,7 @@ export class Atlas {
     const page = this.pages[place.page];
     if (!page) return;
     if (page.dedicated) {
+      if (this.premultiplier?.attached === page.texture) this.premultiplier.attached = null;
       this.gl.deleteTexture(page.texture);
       this.pages[place.page] = null;
       return;
@@ -291,6 +299,7 @@ export class Atlas {
   private repack(skip?: number): void {
     const gl = this.gl;
     for (const page of this.pages) if (page) gl.deleteTexture(page.texture);
+    if (this.premultiplier) this.premultiplier.attached = null;
     this.pages = [];
     this.dead = 0;
     this.generation += 1;
@@ -435,14 +444,19 @@ export class Atlas {
         origin: gl.getUniformLocation(program, "uOrigin"),
         scratch,
         framebuffer,
+        attached: null,
       };
     }
-    const { program, origin, scratch, framebuffer } = this.premultiplier;
-    drawState(gl).texture(0, scratch, true);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
-    drawState(gl).framebuffer(framebuffer);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, target, 0);
+    const premult = this.premultiplier;
+    const { program, origin, scratch, framebuffer } = premult;
     const state = drawState(gl);
+    state.texture(0, scratch, true);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, image);
+    state.framebuffer(framebuffer);
+    if (premult.attached !== target) {
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, target, 0);
+      premult.attached = target;
+    }
     state.viewport(place.x, place.y, place.width, place.height);
     state.unclip();
     state.blend(false);

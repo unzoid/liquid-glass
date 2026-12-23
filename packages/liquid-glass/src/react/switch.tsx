@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import type {
   CSSProperties,
   ComponentPropsWithRef,
@@ -13,8 +13,10 @@ import { placeThumb, thumbRoom, thumbTransform, useThumbStage } from "./thumb-st
 import {
   capturePointer,
   chain,
+  containerBasis,
   fitFace,
   pointIn,
+  pointInBasis,
   prefersReducedMotion,
   useClickGuard,
   useControllable,
@@ -25,6 +27,7 @@ import {
   useIsomorphicLayoutEffect,
   useMergedRef,
   useSurfaceMotion,
+  type ContainerBasis,
 } from "./hooks";
 
 export interface GlassSwitchProps extends Omit<
@@ -118,14 +121,13 @@ export function GlassSwitch({
     [engine],
   );
   const pointer = useRef<number | null>(null);
+  const pointerBasis = useRef<ContainerBasis | null>(null);
   const clickGuard = useClickGuard();
   const applied = useRef({ offset: NaN, face: NaN, on: checked, well: NaN });
 
   // At rest the thumb sleeps; input, layout and new props wake it.
-  const wake = useSurfaceMotion(
-    surface,
-    "thumb",
-    (now, dt, s) => {
+  const step = useCallback(
+    (now: number, dt: number, s: { size: { width: number; height: number }; element: HTMLElement }) => {
       if (!machine || !engine || (fixed && !thumb)) return { shapes: [], moving: false };
       const frame = machine.advance(dt, now);
       if (!fixed && thumb && frame.offset !== applied.current.offset) {
@@ -182,9 +184,9 @@ export function GlassSwitch({
         fitFace(face.current, s.size, shapes);
       return { shapes, moving: frame.moving };
     },
-    "still",
-    { movesLayout: !fixed },
+    [machine, engine, fixed, thumb, scene, root, thumbSize, setThumbSize],
   );
+  const wake = useSurfaceMotion(surface, "thumb", step, "still", { movesLayout: !fixed });
 
   // Thumb travel from the switch's own layout (its CSS sizes), in either writing direction.
   const measure = () => {
@@ -280,6 +282,7 @@ export function GlassSwitch({
   useIsomorphicLayoutEffect(() => {
     if (!disabled || !machine?.pressed) return;
     pointer.current = null;
+    pointerBasis.current = null;
     machine.release(false, performance.now());
     wake();
   }, [disabled, machine, wake]);
@@ -312,26 +315,34 @@ export function GlassSwitch({
           if (event.defaultPrevented || event.button !== 0 || pointer.current !== null || !root)
             return;
           if (padded && event.pointerType === "touch") return;
-          if (!press(pointIn(event, root).x)) return;
+          const basis = containerBasis(root);
+          if (!press(pointInBasis(event, basis).x)) return;
           pointer.current = event.pointerId;
+          pointerBasis.current = basis;
           capturePointer(root, event.pointerId);
         }, onPointerDown)}
         onPointerMove={chain((event: PointerEvent<HTMLButtonElement>) => {
-          if (event.pointerId === pointer.current && root) drag(pointIn(event, root).x);
+          if (event.pointerId === pointer.current && root) {
+            const basis = pointerBasis.current;
+            drag(basis ? pointInBasis(event, basis).x : pointIn(event, root).x);
+          }
         }, onPointerMove)}
         onPointerUp={chain((event: PointerEvent<HTMLButtonElement>) => {
           if (event.pointerId !== pointer.current) return;
           pointer.current = null;
+          pointerBasis.current = null;
           release(true);
         }, onPointerUp)}
         onPointerCancel={chain((event: PointerEvent<HTMLButtonElement>) => {
           if (event.pointerId !== pointer.current) return;
           pointer.current = null;
+          pointerBasis.current = null;
           release(false);
         }, onPointerCancel)}
         onLostPointerCapture={chain((event: PointerEvent<HTMLButtonElement>) => {
           if (event.pointerId !== pointer.current) return;
           pointer.current = null;
+          pointerBasis.current = null;
           release(false);
         }, onLostPointerCapture)}
         onKeyDown={chain((event: KeyboardEvent<HTMLButtonElement>) => {

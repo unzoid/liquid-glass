@@ -81,9 +81,18 @@ export const ARTISTS: readonly Artist[] = data.artists.map((artist) => ({
 }));
 
 const BY_ID = new Map(RELEASES.map((release) => [release.id, release]));
+const ARTIST_BY_ID = new Map(ARTISTS.map((artist) => [artist.id, artist]));
+const RELEASES_BY_ARTIST = new Map<string, Release[]>();
+for (const release of RELEASES) {
+  const list = RELEASES_BY_ARTIST.get(release.artistId);
+  if (list) list.push(release);
+  else RELEASES_BY_ARTIST.set(release.artistId, [release]);
+}
+const EMPTY_RELEASES: readonly Release[] = [];
 export const releaseOf = (id: string) => BY_ID.get(id)!;
-export const artistOf = (id: string) => ARTISTS.find((artist) => artist.id === id);
-export const releasesBy = (id: string) => RELEASES.filter((release) => release.artistId === id);
+export const artistOf = (id: string) => ARTIST_BY_ID.get(id);
+export const releasesBy = (id: string): readonly Release[] =>
+  RELEASES_BY_ARTIST.get(id) ?? EMPTY_RELEASES;
 
 export const artUrl = (url: string, width: number, ratio = 1) =>
   `https://is1-ssl.mzstatic.com/image/thumb/${url}/${Math.round(width)}x${Math.round(width / ratio)}bb.webp`;
@@ -98,24 +107,39 @@ export function isDark(color: string): boolean {
   return 0.299 * r + 0.587 * g + 0.114 * b < 0.56;
 }
 
-export const tunesOf = (release: Release): readonly Tune[] =>
-  release.tracks.map((track, i) => ({
-    ...track,
-    id: `${release.id}-${i}`,
-    artist: release.artist,
-    art: release.cover.url,
-    release,
-  }));
+const TUNES_CACHE = new WeakMap<Release, readonly Tune[]>();
+export const tunesOf = (release: Release): readonly Tune[] => {
+  let cached = TUNES_CACHE.get(release);
+  if (!cached) {
+    cached = release.tracks.map((track, i) => ({
+      ...track,
+      id: `${release.id}-${i}`,
+      artist: release.artist,
+      art: release.cover.url,
+      release,
+    }));
+    TUNES_CACHE.set(release, cached);
+  }
+  return cached;
+};
 
-export const topSongsOf = (artist: Artist): readonly Tune[] =>
-  artist.songs.map(({ from, ...song }, i) => ({
-    ...song,
-    note: from,
-    id: `${artist.id}-${i}`,
-    artist: artist.name,
-    seconds: 200,
-    release: releasesBy(artist.id).find((release) => from.startsWith(release.title)),
-  }));
+const TOP_SONGS_CACHE = new WeakMap<Artist, readonly Tune[]>();
+export const topSongsOf = (artist: Artist): readonly Tune[] => {
+  let cached = TOP_SONGS_CACHE.get(artist);
+  if (!cached) {
+    const artistReleases = releasesBy(artist.id);
+    cached = artist.songs.map(({ from, ...song }, i) => ({
+      ...song,
+      note: from,
+      id: `${artist.id}-${i}`,
+      artist: artist.name,
+      seconds: 200,
+      release: artistReleases.find((release) => from.startsWith(release.title)),
+    }));
+    TOP_SONGS_CACHE.set(artist, cached);
+  }
+  return cached;
+};
 
 const words = (text: string) =>
   text

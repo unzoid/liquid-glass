@@ -6,7 +6,16 @@ import {
   GlassMenuSeparator,
   GlassMenuTrigger,
 } from "@moerat/liquid-glass/react";
-import { createContext, memo, startTransition, use, useEffect, useRef, useState } from "react";
+import {
+  createContext,
+  memo,
+  startTransition,
+  use,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import type { ReactNode, UIEvent } from "react";
 import { paintMelt } from "../melt";
 import { fade, ProgressiveBlur } from "../ProgressiveBlur";
@@ -29,26 +38,31 @@ import {
 import { artistOf, artUrl, isDark, RELEASES, releasesBy, topSongsOf, tunesOf } from "./charts";
 import type { Art, Artist, Release, Tune } from "./charts";
 
-/** What the pages can do: they are all looking at the same player and the same library. */
-export interface Music {
-  readonly current: Tune;
-  readonly playing: boolean;
+/** Stable actions shared by every page without re-rendering when playback or library state changes. */
+export interface MusicActions {
   readonly play: (tunes: readonly Tune[], at?: number) => void;
   readonly shuffle: (tunes: readonly Tune[]) => void;
   readonly toggle: () => void;
   readonly share: () => void;
-  readonly saved: ReadonlySet<string>;
   readonly save: (id: string) => void;
   /** Open a page out of the element that was tapped, or from the side without one. */
   readonly openRelease: (release: Release, from?: Element) => void;
   readonly openArtist: (artist: Artist, from?: Element) => void;
   readonly onScroll: (event: UIEvent<HTMLElement>) => void;
 }
-export const MusicContext = createContext<Music | null>(null);
-export const useMusic = () => use(MusicContext)!;
+/** Playback and saved-library state, subscribed to only by components that display it. */
+export interface MusicState {
+  readonly current: Tune;
+  readonly playing: boolean;
+  readonly saved: ReadonlySet<string>;
+}
+export const MusicActionsContext = createContext<MusicActions | null>(null);
+export const MusicStateContext = createContext<MusicState | null>(null);
+export const useMusicActions = () => use(MusicActionsContext)!;
+export const useMusicState = () => use(MusicStateContext)!;
 
 /** A picture from Apple, on its own color until it is here. */
-export function Cover({
+export const Cover = memo(function Cover({
   art,
   size,
   className = "",
@@ -67,12 +81,13 @@ export function Cover({
         alt=""
         crossOrigin="anonymous"
         loading="lazy"
+        decoding="async"
         draggable={false}
       />
       {children}
     </span>
   );
-}
+});
 
 const Explicit = () => (
   <span className="am-e" role="img" aria-label="Explicit">
@@ -89,8 +104,15 @@ const Bars = ({ moving }: { readonly moving: boolean }) => (
   </span>
 );
 
-function TuneMenu({ tune, here }: { readonly tune: Tune; readonly here?: Release }) {
-  const { saved, save, share, openRelease, openArtist } = useMusic();
+const TuneMenu = memo(function TuneMenu({
+  tune,
+  here,
+}: {
+  readonly tune: Tune;
+  readonly here?: Release;
+}) {
+  const { save, share, openRelease, openArtist } = useMusicActions();
+  const { saved } = useMusicState();
   const { release } = tune;
   const artist = release && artistOf(release.artistId);
   return (
@@ -139,11 +161,12 @@ function TuneMenu({ tune, here }: { readonly tune: Tune; readonly here?: Release
       </GlassMenuPopup>
     </GlassMenu>
   );
-}
+});
 
 /** Songs with their covers. */
-export function TuneList({ tunes }: { readonly tunes: readonly Tune[] }) {
-  const { current, playing, play, toggle } = useMusic();
+export const TuneList = memo(function TuneList({ tunes }: { readonly tunes: readonly Tune[] }) {
+  const { play, toggle } = useMusicActions();
+  const { current, playing } = useMusicState();
   return (
     <ul className="am-tunes">
       {tunes.map((tune, i) => (
@@ -173,16 +196,16 @@ export function TuneList({ tunes }: { readonly tunes: readonly Tune[] }) {
       ))}
     </ul>
   );
-}
+});
 
-export function ReleaseTile({
+export const ReleaseTile = memo(function ReleaseTile({
   release,
   size = 160,
 }: {
   readonly release: Release;
   readonly size?: number;
 }) {
-  const { openRelease } = useMusic();
+  const { openRelease } = useMusicActions();
   return (
     <button
       type="button"
@@ -200,10 +223,10 @@ export function ReleaseTile({
       <small>{release.artist}</small>
     </button>
   );
-}
+});
 
-export function ArtistTile({ artist }: { readonly artist: Artist }) {
-  const { openArtist } = useMusic();
+export const ArtistTile = memo(function ArtistTile({ artist }: { readonly artist: Artist }) {
+  const { openArtist } = useMusicActions();
   return (
     <button
       type="button"
@@ -218,9 +241,9 @@ export function ArtistTile({ artist }: { readonly artist: Artist }) {
       </b>
     </button>
   );
-}
+});
 
-export function Shelf({
+export const Shelf = memo(function Shelf({
   title,
   children,
   rows,
@@ -240,7 +263,7 @@ export function Shelf({
       </div>
     </section>
   );
-}
+});
 
 const HERO = 393;
 const INSET = 248;
@@ -364,9 +387,12 @@ function PageScroll({
   readonly past: number;
   readonly children: ReactNode;
 }) {
-  const { onScroll } = useMusic();
+  const { onScroll } = useMusicActions();
   const [gone, setGone] = useState(false);
+  const goneRef = useRef(false);
   const scroller = useRef<HTMLDivElement>(null);
+  const heroRef = useRef<HTMLElement | null>(null);
+  const stretched = useRef(false);
   return (
     <>
       <div
@@ -374,15 +400,25 @@ function PageScroll({
         className="am-scroll"
         onScroll={(event) => {
           onScroll(event);
-          const { scrollTop } = event.currentTarget;
-          setGone(scrollTop > past);
+          const el = event.currentTarget;
+          const { scrollTop } = el;
+          const nextGone = scrollTop > past;
+          if (goneRef.current !== nextGone) {
+            goneRef.current = nextGone;
+            setGone(nextGone);
+          }
           // Pulled down past its start, the picture stretches to fill what opens above it.
-          const hero = event.currentTarget.querySelector<HTMLElement>(".am-hero-art");
-          if (hero)
-            hero.style.transform =
-              scrollTop < 0
-                ? `translateY(${scrollTop}px) scale(${1 - scrollTop / hero.offsetHeight})`
-                : "";
+          if (scrollTop < 0) {
+            heroRef.current ??= el.querySelector<HTMLElement>(".am-hero-art");
+            const hero = heroRef.current;
+            if (hero) {
+              hero.style.transform = `translateY(${scrollTop}px) scale(${1 - scrollTop / hero.offsetHeight})`;
+              stretched.current = true;
+            }
+          } else if (stretched.current && heroRef.current) {
+            heroRef.current.style.transform = "";
+            stretched.current = false;
+          }
         }}
       >
         {children}
@@ -421,16 +457,20 @@ export const ReleasePage = memo(function ReleasePage({
   release,
   still,
 }: Opened & { readonly release: Release }) {
-  const { current, playing, play, shuffle, toggle, saved, save, openArtist } = useMusic();
+  const { play, shuffle, toggle, save, openArtist } = useMusicActions();
+  const { current, playing, saved } = useMusicState();
   const opened = useOpened();
   const { tall, cover } = release;
   const tunes = tunesOf(release);
   const mine = current.release === release && tunes.some((tune) => tune.id === current.id);
   const artist = artistOf(release.artistId);
-  const others = releasesBy(release.artistId).filter((one) => one !== release);
-  const like = RELEASES.filter((one) => one !== release && !others.includes(one)).toSorted(
-    (a, b) => Number(b.genre === release.genre) - Number(a.genre === release.genre),
-  );
+  const { others, like } = useMemo(() => {
+    const othersList = releasesBy(release.artistId).filter((one) => one !== release);
+    const likeList = RELEASES.filter((one) => one !== release && !othersList.includes(one))
+      .toSorted((a, b) => Number(b.genre === release.genre) - Number(a.genre === release.genre))
+      .slice(0, 8);
+    return { others: othersList, like: likeList };
+  }, [release]);
   return (
     <PageScroll title={release.title} past={400}>
       <header className="am-hero" data-tall={tall ? "" : undefined}>
@@ -525,7 +565,7 @@ export const ReleasePage = memo(function ReleasePage({
               </Shelf>
             )}
             <Shelf title="You Might Also Like">
-              {like.slice(0, 8).map((one) => (
+              {like.map((one) => (
                 <ReleaseTile key={one.id} release={one} />
               ))}
             </Shelf>
@@ -540,11 +580,15 @@ export const ArtistPage = memo(function ArtistPage({
   artist,
   still,
 }: Opened & { readonly artist: Artist }) {
-  const { play, shuffle, saved, save, openRelease, current, playing, toggle } = useMusic();
+  const { play, shuffle, save, openRelease, toggle } = useMusicActions();
+  const { saved, current, playing } = useMusicState();
   const opened = useOpened();
   const songs = topSongsOf(artist);
   const releases = releasesBy(artist.id);
-  const latest = releases.toSorted((a, b) => b.year - a.year)[0];
+  const latest = useMemo(
+    () => releases.toSorted((a, b) => b.year - a.year)[0],
+    [releases],
+  );
   const mine = songs.some((song) => song.id === current.id);
   return (
     <PageScroll title={artist.name} past={330}>

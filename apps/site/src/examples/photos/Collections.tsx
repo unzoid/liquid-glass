@@ -7,7 +7,7 @@ import {
 } from "@moerat/liquid-glass/react";
 import type { MouseEvent } from "react";
 import { BackGlyph, ChevronGlyph, DownGlyph, HeartFillGlyph, MoreGlyph } from "../symbols";
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { ProgressiveBlur } from "../ProgressiveBlur";
 import { Grid } from "./Grid";
 import { ALBUMS, FEATURED, fullOf, LIBRARY, MEMORIES, PETS, thumbOf } from "./library";
@@ -75,6 +75,7 @@ function Section({
                 src={size === "large" ? fullOf(album.cover.picture) : thumbOf(album.cover.picture)}
                 alt=""
                 loading="lazy"
+                decoding="async"
                 draggable={false}
               />
               {album.title !== "Featured" && (
@@ -96,7 +97,7 @@ function Section({
   );
 }
 
-export function Collections({
+export const Collections = memo(function Collections({
   shown,
   inert,
   avatar,
@@ -152,7 +153,7 @@ export function Collections({
       ))}
     </div>
   );
-}
+});
 
 /** One album's photos, pushed in from the right over the page it came from. */
 export function AlbumPage({

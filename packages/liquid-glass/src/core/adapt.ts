@@ -25,8 +25,6 @@ import { TONE_FADE_S } from "./tone";
 /** A backdrop reading without its surface id (see `BackdropReading`). */
 export type BackdropLevels = Omit<BackdropReading, "id">;
 
-const LEVEL_KEYS = ["luma", "contrast", "bright", "detail"] as const;
-
 export interface AdaptState {
   /** The readings acted on, or null before the first. */
   readonly target: BackdropLevels | null;
@@ -200,7 +198,12 @@ export function meaningfulChange(
       Math.abs(then.frost - now.frost) >= CLEAR_FROST_STEP
     );
   }
-  return LEVEL_KEYS.some((key) => Math.abs(next[key] - current[key]) > READING_DEAD_BAND);
+  return (
+    Math.abs(next.luma - current.luma) > READING_DEAD_BAND ||
+    Math.abs(next.contrast - current.contrast) > READING_DEAD_BAND ||
+    Math.abs(next.bright - current.bright) > READING_DEAD_BAND ||
+    Math.abs(next.detail - current.detail) > READING_DEAD_BAND
+  );
 }
 
 const READING_DEAD_BAND = 0.03;
@@ -217,9 +220,15 @@ export function hear(state: AdaptState, input: AdaptInput, reading: BackdropLeve
   const share = input.kind === "clear" ? CLEAR_READING_SHARE : 1;
   if (!state.heard || share >= 1) return { ...state, heard: reading };
   const from = state.heard;
-  const heard = { ...from };
-  for (const key of LEVEL_KEYS) heard[key] = from[key] + (reading[key] - from[key]) * share;
-  return { ...state, heard };
+  return {
+    ...state,
+    heard: {
+      luma: from.luma + (reading.luma - from.luma) * share,
+      contrast: from.contrast + (reading.contrast - from.contrast) * share,
+      bright: from.bright + (reading.bright - from.bright) * share,
+      detail: from.detail + (reading.detail - from.detail) * share,
+    },
+  };
 }
 
 /**
@@ -240,15 +249,29 @@ export function combineLevels(
   parts: readonly { readonly levels: BackdropLevels; readonly weight: number }[],
 ): BackdropLevels | null {
   let total = 0;
-  const sum = { luma: 0, contrast: 0, bright: 0, detail: 0 };
-  for (const { levels, weight } of parts) {
+  let luma = 0;
+  let contrast = 0;
+  let bright = 0;
+  let detail = 0;
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i]!;
+    const weight = part.weight;
     if (!(weight > 0)) continue;
     total += weight;
-    for (const key of LEVEL_KEYS) sum[key] += levels[key] * weight;
+    const levels = part.levels;
+    luma += levels.luma * weight;
+    contrast += levels.contrast * weight;
+    bright += levels.bright * weight;
+    detail += levels.detail * weight;
   }
   if (total <= 0) return null;
-  for (const key of LEVEL_KEYS) sum[key] /= total;
-  return sum;
+  const inv = 1 / total;
+  return {
+    luma: luma * inv,
+    contrast: contrast * inv,
+    bright: bright * inv,
+    detail: detail * inv,
+  };
 }
 
 /** Fine detail (running text): 0 over flat color and photos, 1 over dense text. */
@@ -283,13 +306,19 @@ export function stepAdapt(
   let moving = false;
   if (target) {
     if (!shown || reducedMotion) shown = target;
-    else {
+    else if (shown !== target) {
       const k = 1 - Math.exp(-seconds / (input.kind === "clear" ? CLEAR_SETTLE_S : SETTLE_S));
-      const from = shown;
-      const next = { ...from };
-      for (const key of LEVEL_KEYS) next[key] = from[key] + (target[key] - from[key]) * k;
-      if (LEVEL_KEYS.some((key) => Math.abs(next[key] - target[key]) > 0.004)) {
-        shown = next;
+      const luma = shown.luma + (target.luma - shown.luma) * k;
+      const contrast = shown.contrast + (target.contrast - shown.contrast) * k;
+      const bright = shown.bright + (target.bright - shown.bright) * k;
+      const detail = shown.detail + (target.detail - shown.detail) * k;
+      if (
+        Math.abs(luma - target.luma) > 0.004 ||
+        Math.abs(contrast - target.contrast) > 0.004 ||
+        Math.abs(bright - target.bright) > 0.004 ||
+        Math.abs(detail - target.detail) > 0.004
+      ) {
+        shown = { luma, contrast, bright, detail };
         moving = true;
       } else shown = target;
     }
@@ -396,6 +425,7 @@ export function adaptMaterial(
   if (!levels) return material;
   // Fine detail (running text) is what makes glass hard to read through.
   const busy = busyOf(levels);
+  const shadow = material.shadow;
   if (material.kind === "clear") {
     // Clear glass over text diffuses it a little, so letters behind don't read as letters next
     // to the labels; bright content needs the dimming layer, dark content doesn't.
@@ -404,45 +434,46 @@ export function adaptMaterial(
     // Dark labels over flat light content (the "light" tone) need no dimming layer: it fades
     // with the labels, eased in and out like the glass's own flip.
     const fade = labels * labels * (3 - 2 * labels);
-    return quantized({ ...material, frost, dim: look.dim * fade });
+    const dim = quantize128(look.dim * fade);
+    const nextShadow = shadow
+      ? { ...shadow, color: [0, 0, 0, quantize128(shadow.color[3])] as const }
+      : null;
+    return { ...material, frost, dim, shadow: nextShadow };
   }
   // Keep the frost cache shared. Compress the face toward the label's opposite pole over
   // dense strokes, in small steps so settling readings don't redraw an otherwise still bar.
   const veil = Math.round(busy * 12) / 64;
-  const ranged =
-    veil === 0
-      ? material
-      : {
-          ...material,
-          lift: material.lift * (1 - veil) + (1 - labels) * veil,
-          gain: material.gain * (1 - veil),
-          curve: material.curve * (1 - veil),
-          saturation: material.saturation * (1 - veil),
-        };
-  const shadow = ranged.shadow;
-  if (!shadow) return quantized(ranged);
-  // Regular glass: a stronger shadow over text, a lighter one over a flat light background.
-  const flatLight = levels.luma * (1 - busy) * (1 - smoothstep(0.1, 0.4, levels.contrast));
-  const scale =
-    (1 + SHADOW_OVER_TEXT * busy) * (1 - SHADOW_OVER_LIGHT * smoothstep(0.6, 0.95, flatLight));
-  return quantized({
-    ...ranged,
-    shadow: { ...shadow, color: [0, 0, 0, Math.min(1, shadow.color[3] * scale)] },
-  });
+  const dim = quantize128(material.dim);
+  let nextShadow: Material["shadow"] = null;
+  if (shadow) {
+    // Regular glass: a stronger shadow over text, a lighter one over a flat light background.
+    const flatLight = levels.luma * (1 - busy) * (1 - smoothstep(0.1, 0.4, levels.contrast));
+    const scale =
+      (1 + SHADOW_OVER_TEXT * busy) * (1 - SHADOW_OVER_LIGHT * smoothstep(0.6, 0.95, flatLight));
+    nextShadow = {
+      ...shadow,
+      color: [0, 0, 0, quantize128(Math.min(1, shadow.color[3] * scale))],
+    };
+  }
+  if (veil === 0) return { ...material, dim, shadow: nextShadow };
+  const keep = 1 - veil;
+  return {
+    ...material,
+    lift: material.lift * keep + (1 - labels) * veil,
+    gain: material.gain * keep,
+    curve: material.curve * keep,
+    saturation: material.saturation * keep,
+    dim,
+    shadow: nextShadow,
+  };
 }
 
 /**
  * Adapted values change a little with every reading; rounding them keeps a surface from being
  * redrawn (and re-presented) for changes nobody can see.
  */
-function quantized(material: Material): Material {
-  const step = (x: number, by: number) => Math.round(x / by) * by;
-  const shadow = material.shadow;
-  return {
-    ...material,
-    dim: step(material.dim, 1 / 128),
-    shadow: shadow ? { ...shadow, color: [0, 0, 0, step(shadow.color[3], 1 / 128)] } : null,
-  };
+function quantize128(x: number): number {
+  return Math.round(x * 128) / 128;
 }
 
 /**

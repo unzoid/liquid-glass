@@ -7,7 +7,9 @@ import { forecast, lookAhead } from "../scene/ios/forecast";
 import {
   GroupContext,
   capturePointer,
+  containerBasis,
   glideStyle,
+  pointInBasis,
   pressAhead,
   pressBodies,
   useIsomorphicLayoutEffect,
@@ -20,6 +22,7 @@ import {
   useGlassSurface,
   useMergedRef,
   useSurfaceMotion,
+  type ContainerBasis,
 } from "./hooks";
 
 export function faceTransform(body: Rect, width: number, height: number) {
@@ -112,15 +115,20 @@ export function GlassButton({
     [engine, pressScale],
   );
   const pointer = useRef<number | null>(null);
+  const pointerBasis = useRef<ContainerBasis | null>(null);
+  const applied = useRef({
+    faceTransform: "",
+    ringRadius: "",
+    ringTransform: "",
+    pressAttr: false,
+  });
 
   const face = useRef<HTMLSpanElement>(null);
   const ring = useRef<HTMLSpanElement>(null);
   const select = "data-lg-select-trigger" in props;
   // Still, the button sleeps until a press, a pointer move or a new size wakes it.
-  const wake = useSurfaceMotion(
-    surface,
-    "press",
-    (_now, dt, s) => {
+  const step = useCallback(
+    (_now: number, dt: number, s: { size: { width: number; height: number }; radii: Radii; element: HTMLElement }) => {
       if (!machine || !engine) return { shapes: [], moving: false };
       machine.size(s.size.width, s.size.height);
       const frame = machine.advance(dt);
@@ -140,34 +148,47 @@ export function GlassButton({
       const inGlass = labelsInGlass && !group;
       // The face and the ring follow the body the worker draws: through the scene, which keeps
       // them at the display's rate where the page is painted at half of it.
-      if (face.current)
-        glideStyle(
-          scene,
-          face.current,
-          { transform: inGlass ? "" : transform },
-          inGlass ? undefined : follow,
-        );
+      const nextFaceTransform = inGlass ? "" : transform;
+      const facePlan = inGlass ? undefined : follow;
+      if (face.current && (facePlan || nextFaceTransform !== applied.current.faceTransform)) {
+        applied.current.faceTransform = nextFaceTransform;
+        glideStyle(scene, face.current, { transform: nextFaceTransform }, facePlan);
+      }
       if (
         ring.current &&
         (select ||
+          applied.current.ringRadius ||
+          applied.current.ringTransform ||
           ring.current.style.borderRadius ||
           ring.current.style.transform ||
           s.element === s.element.ownerDocument.activeElement)
       ) {
         const nextRadius = transform && shapes[0] ? ringRadius(frame.body, shapes[0].radii) : "";
-        if (ring.current.style.borderRadius !== nextRadius)
-          ring.current.style.borderRadius = nextRadius;
-        glideStyle(scene, ring.current, { transform }, follow);
+        if (nextRadius !== applied.current.ringRadius) {
+          applied.current.ringRadius = nextRadius;
+          if (ring.current.style.borderRadius !== nextRadius)
+            ring.current.style.borderRadius = nextRadius;
+        }
+        if (follow || transform !== applied.current.ringTransform) {
+          applied.current.ringTransform = transform;
+          glideStyle(scene, ring.current, { transform }, follow);
+        }
       }
-      if (resting) s.element.removeAttribute("data-lg-press");
+      if (resting && applied.current.pressAttr) {
+        applied.current.pressAttr = false;
+        s.element.removeAttribute("data-lg-press");
+      }
       return { shapes, moving: frame.moving };
     },
-    "still",
+    [machine, engine, scene, labelsInGlass, group, select],
   );
+  const wake = useSurfaceMotion(surface, "press", step, "still");
 
   useIsomorphicLayoutEffect(() => {
     return () => {
       pointer.current = null;
+      pointerBasis.current = null;
+      applied.current.pressAttr = false;
       element?.removeAttribute("data-lg-press");
       if (element) {
         pressBodies.delete(element);
@@ -180,13 +201,16 @@ export function GlassButton({
   // neighbour that is still springing back after its pointer was released.
   const start = (point?: { x: number; y: number }) => {
     if (props.disabled || !machine) return;
+    applied.current.pressAttr = true;
     element?.setAttribute("data-lg-press", "held");
     machine.press(point);
     wake();
   };
   const end = useCallback(() => {
     pointer.current = null;
+    pointerBasis.current = null;
     if (!machine?.pressed) return;
+    applied.current.pressAttr = true;
     element?.setAttribute("data-lg-press", "return");
     machine.release();
     wake();
@@ -203,7 +227,8 @@ export function GlassButton({
     const follow = (event: TouchEvent) => {
       const touch = event.targetTouches[0];
       if (!touch || event.targetTouches.length !== 1 || pointer.current === null) return;
-      machine.move(pointIn(touch, element));
+      const basis = pointerBasis.current;
+      machine.move(basis ? pointInBasis(touch, basis) : pointIn(touch, element));
       wake();
     };
     element.addEventListener("touchmove", follow, { passive: true });
@@ -220,11 +245,14 @@ export function GlassButton({
         if (event.defaultPrevented || event.button !== 0 || pointer.current !== null) return;
         pointer.current = event.pointerId;
         capturePointer(event.currentTarget, event.pointerId);
-        start(pointIn(event, event.currentTarget));
+        const basis = containerBasis(event.currentTarget);
+        pointerBasis.current = basis;
+        start(pointInBasis(event, basis));
       }, onPointerDown)}
       onPointerMove={chain((event: PointerEvent<HTMLButtonElement>) => {
         if (event.pointerId !== pointer.current || !element || !machine) return;
-        machine.move(pointIn(event, element));
+        const basis = pointerBasis.current;
+        machine.move(basis ? pointInBasis(event, basis) : pointIn(event, element));
         wake();
       }, onPointerMove)}
       onPointerUp={chain((event: PointerEvent<HTMLButtonElement>) => {
@@ -284,6 +312,8 @@ export function ActionButton({
   );
 }
 
+const noopPress = () => {};
+
 /** Animate the entire element for native actions and custom pressable surfaces. */
 export function useActionPress(disabled = false, kind: "action" | "surface" | "row" = "action") {
   const scene = useGlassScene();
@@ -303,16 +333,10 @@ export function useActionPress(disabled = false, kind: "action" | "surface" | "r
     if (disabled) end.current?.();
   }, [disabled]);
 
+  if (disabled || !scene || !engine) return noopPress;
+
   const press = (event: PointerEvent<HTMLElement>) => {
-    if (
-      event.defaultPrevented ||
-      event.button !== 0 ||
-      disabled ||
-      end.current ||
-      !scene ||
-      !engine ||
-      prefersReducedMotion()
-    )
+    if (event.defaultPrevented || event.button !== 0 || end.current || prefersReducedMotion())
       return;
     const { currentTarget: node, pointerId } = event;
     if (node.matches(":disabled,[aria-disabled=true]")) return;
@@ -361,37 +385,45 @@ export function useActionPress(disabled = false, kind: "action" | "surface" | "r
       scene.requestFrame();
     };
     end.current = release;
-    view.addEventListener("pointermove", move, true);
+    view.addEventListener("pointermove", move, { capture: true, passive: true });
     if (scene.controllers && event.pointerType === "touch")
       node.addEventListener("touchmove", touchMove, { passive: true });
-    view.addEventListener("pointerup", up, true);
-    view.addEventListener("pointercancel", up, true);
-    view.addEventListener("blur", release);
+    view.addEventListener("pointerup", up, { capture: true, passive: true });
+    view.addEventListener("pointercancel", up, { capture: true, passive: true });
+    view.addEventListener("blur", release, { passive: true });
     machine.size(width, height);
-    machine.press(pointIn(event, node));
+    machine.press({
+      x: ((event.clientX - box.left) * width) / box.width,
+      y: ((event.clientY - box.top) * height) / box.height,
+    });
     // Do not replace an author's own inline transform.
     const playback =
       scene.controllers &&
       !node.style.transform &&
       !node.closest("[data-lg-menu-submenu],[data-lg-menu-subpanel]");
+    let lastTransform = "";
     const cancel = scene.animate(
       (_now, dt) => {
         const frame = machine.advance(dt);
         const transform = faceTransform(frame.body, width, height);
-        if (playback)
-          scene.glide(
-            node,
-            { transform },
-            frame.moving
-              ? lookAhead(machine.revision, () =>
-                  forecast(machine, (t) => machine.advance(t)),
-                ).plan((f) => ({ transform: faceTransform(f.body, width, height) }))
-              : undefined,
-          );
-        else if (transform && node.style.getPropertyValue("--_lg-action-transform") !== transform)
-          node.style.setProperty("--_lg-action-transform", transform);
-        else if (!transform && node.style.getPropertyValue("--_lg-action-transform"))
-          node.style.removeProperty("--_lg-action-transform");
+        if (playback) {
+          if (frame.moving || transform !== lastTransform) {
+            lastTransform = transform;
+            scene.glide(
+              node,
+              { transform },
+              frame.moving
+                ? lookAhead(machine.revision, () =>
+                    forecast(machine, (t) => machine.advance(t)),
+                  ).plan((f) => ({ transform: faceTransform(f.body, width, height) }))
+                : undefined,
+            );
+          }
+        } else if (transform !== lastTransform) {
+          lastTransform = transform;
+          if (transform) node.style.setProperty("--_lg-action-transform", transform);
+          else node.style.removeProperty("--_lg-action-transform");
+        }
         if (!machine.pressed && !frame.moving) stop.current?.();
         return frame.moving;
       },

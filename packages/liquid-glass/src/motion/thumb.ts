@@ -73,14 +73,22 @@ export function createThumbMachine(
           size.height * (lift.raised ? (slider ? 1.55 : 115 / 72) : 1),
         );
       }
-      return {
+      const frame: {
+        progress: number;
+        stretch: number;
+        expansion?: number;
+        crossScale?: number;
+        lensOffset?: number;
+        moving: boolean;
+      } = {
         progress: lift.progress,
         stretch: flex.sx - 1,
-        ...(lift.expansion !== lift.progress && { expansion: lift.expansion }),
-        ...((flex.sy !== 1 || flex.sx !== 1) && { crossScale: flex.sy }),
-        ...(flex.offset !== 0 && { lensOffset: flex.offset }),
         moving: lift.moving || flex.moving,
       };
+      if (lift.expansion !== lift.progress) frame.expansion = lift.expansion;
+      if (flex.sy !== 1 || flex.sx !== 1) frame.crossScale = flex.sy;
+      if (flex.offset !== 0) frame.lensOffset = flex.offset;
+      return frame;
     },
   };
 }

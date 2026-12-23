@@ -239,6 +239,10 @@ export function animatePanelMorph({
   const popover = mask.hasAttribute("data-lg-popover-clip");
   const release = popover && surface && !instant ? holdControls(scene, surface.element) : () => {};
   let faceGone = false;
+  let lastClip: string | null = null;
+  let lastRing: string | null = null;
+  let lastIconTransform: string | null = null;
+  let lastIconOpacity: string | null = null;
   /** The frame that shows the trigger's own glass again, once the panel has closed. */
   let handBack = 0;
   let handedAt = 0;
@@ -310,10 +314,14 @@ export function animatePanelMorph({
     if (clip) {
       const p = clip.panel;
       const { width: w, height: h } = at.panel;
-      mask.style.clipPath =
+      const nextClip =
         clip.grown >= 0.998 && opening
           ? ""
           : `inset(${p.y}px ${w - p.x - p.width}px ${h - p.y - p.height}px ${p.x}px round ${clip.corner}px)`;
+      if (nextClip !== lastClip) {
+        lastClip = nextClip;
+        mask.style.clipPath = nextClip;
+      }
     }
     if (!still) {
       // What the page paints is there before its glass.
@@ -338,15 +346,25 @@ export function animatePanelMorph({
       // Dissolve the invalid ring before the droplet neck forms, and restore it once absorbed.
       if (host.hasAttribute("data-invalid")) {
         const ring = Math.max(0, Math.min(1, 1 - view.grown / 0.14));
-        host.style.setProperty("--_lg-ring", ring < 0.01 ? "0" : String(ring));
+        const nextRing = ring < 0.01 ? "0" : String(ring);
+        if (nextRing !== lastRing) {
+          lastRing = nextRing;
+          host.style.setProperty("--_lg-ring", nextRing);
+        }
       }
       // While the face is proxied inside the ignored host, the trigger's own face is hidden:
       // writing CSS vars onto the trigger would wake the scene's MutationObserver every frame.
       if (trigger.hasAttribute("data-lg-face-proxied")) return;
     }
     if (run) return;
-    if (iconTransform) trigger.style.setProperty("--lg-menu-icon-transform", iconTransform);
-    trigger.style.setProperty("--lg-menu-icon", iconOpacity);
+    if (iconTransform && iconTransform !== lastIconTransform) {
+      lastIconTransform = iconTransform;
+      trigger.style.setProperty("--lg-menu-icon-transform", iconTransform);
+    }
+    if (iconOpacity !== lastIconOpacity) {
+      lastIconOpacity = iconOpacity;
+      trigger.style.setProperty("--lg-menu-icon", iconOpacity);
+    }
   };
   const finish = () => {
     release();

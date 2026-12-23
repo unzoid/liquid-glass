@@ -134,26 +134,38 @@ function drop(message: WorkerMessage): void {
   for (const { bitmap } of message.pictures ?? []) bitmap.close();
 }
 
-type Canvases = Map<
-  number,
-  { readonly glass: HTMLCanvasElement | null; readonly cast: HTMLCanvasElement | null }
->;
+interface CanvasSlot {
+  readonly canvas: HTMLCanvasElement;
+  context: CanvasRenderingContext2D | null;
+  compositeOp: "copy" | "source-over" | null;
+}
+
+type Canvases = Map<number, { glass: CanvasSlot | null; cast: CanvasSlot | null }>;
 
 /** Put what the worker drew on the canvases it is for, all of it in one task. */
 function show(pictures: readonly Picture[], canvases: Canvases): void {
   for (const { bitmap, parts } of pictures) {
     for (const part of parts) {
-      const canvas = canvases.get(part.surface)?.[part.cast ? "cast" : "glass"];
-      if (!canvas) continue;
+      const slot = canvases.get(part.surface)?.[part.cast ? "cast" : "glass"];
+      if (!slot) continue;
+      const { canvas } = slot;
       const { width, height, canvasWidth, canvasHeight, dx, dy } = part;
       // Even setting the size it has clears a canvas.
-      if (canvas.width !== canvasWidth) canvas.width = canvasWidth;
-      if (canvas.height !== canvasHeight) canvas.height = canvasHeight;
-      const context = canvas.getContext("2d");
+      if (canvas.width !== canvasWidth || canvas.height !== canvasHeight) {
+        if (canvas.width !== canvasWidth) canvas.width = canvasWidth;
+        if (canvas.height !== canvasHeight) canvas.height = canvasHeight;
+        // Resizing resets the 2D context state back to "source-over".
+        slot.compositeOp = null;
+      }
+      const context = (slot.context ??= canvas.getContext("2d"));
       if (!context) continue;
       const whole = width === canvasWidth && height === canvasHeight;
       // "copy" would clear the rest of the canvas.
-      context.globalCompositeOperation = whole ? "copy" : "source-over";
+      const op = whole ? "copy" : "source-over";
+      if (slot.compositeOp !== op) {
+        context.globalCompositeOperation = op;
+        slot.compositeOp = op;
+      }
       if (!whole) context.clearRect(dx, dy, width, height);
       context.drawImage(bitmap, part.x, part.y, width, height, dx, dy, width, height);
     }
@@ -188,14 +200,22 @@ export function createRenderClient(options: {
   let unwatchTelemetry: (() => void) | null = null;
   let detachListeners: (() => void) | null = null;
   let watchdog: ReturnType<typeof setTimeout> | undefined;
+  let waitingSince = 0;
 
   /** Where the page keeps its canvases: those of each surface. */
   const canvases: Canvases = new Map();
 
+  const clearWatchdog = () => {
+    if (watchdog !== undefined) {
+      clearTimeout(watchdog);
+      watchdog = undefined;
+    }
+  };
+
   const fail = (message: string) => {
     if (failed) return;
     failed = true;
-    clearTimeout(watchdog);
+    clearWatchdog();
     pending.length = 0;
     detachListeners?.();
     detachListeners = null;
@@ -204,9 +224,21 @@ export function createRenderClient(options: {
     options.onError(message);
   };
 
+  const onWatchdog = () => {
+    watchdog = undefined;
+    if (failed) return;
+    if (ready && !pending.length) return;
+    const remaining = waitingSince + RESPONSE_TIMEOUT_MS - performance.now();
+    if (remaining <= 0) {
+      fail("The glass worker stopped responding");
+      return;
+    }
+    watchdog = setTimeout(onWatchdog, remaining);
+  };
+
   const expectResponse = () => {
-    clearTimeout(watchdog);
-    watchdog = setTimeout(() => fail("The glass worker stopped responding"), RESPONSE_TIMEOUT_MS);
+    waitingSince = performance.now();
+    if (watchdog === undefined) watchdog = setTimeout(onWatchdog, RESPONSE_TIMEOUT_MS);
   };
 
   const post = (message: PageMessage, transfer: Transferable[] = []) => {
@@ -254,7 +286,7 @@ export function createRenderClient(options: {
             if (message.pictures) show(message.pictures, canvases);
             while (pending.length && (pending[0] ?? Infinity) <= message.sequence) pending.shift();
             if (pending.length) expectResponse();
-            else clearTimeout(watchdog);
+            else clearWatchdog();
             // The worker stamps time on its own clock; bring it onto the page's.
             const at = message.at - performance.timeOrigin;
             for (const listener of listeners) listener(message.sequence, at);
@@ -277,7 +309,7 @@ export function createRenderClient(options: {
             options.onLost();
             return;
           case "ready":
-            clearTimeout(watchdog);
+            clearWatchdog();
             ready = true;
             markReady();
             options.onReady();
@@ -312,16 +344,25 @@ export function createRenderClient(options: {
     }
   }
 
+  const makeSlot = (canvas: HTMLCanvasElement): CanvasSlot => ({
+    canvas,
+    context: null,
+    compositeOp: null,
+  });
+
   return {
     attach(surface, canvas, cast = false) {
       if (!worker || failed) return;
       if (options.pictures) {
-        canvases.set(
-          surface,
-          cast
-            ? { glass: null, ...canvases.get(surface), cast: canvas }
-            : { glass: canvas, cast: null },
-        );
+        const existing = canvases.get(surface);
+        if (cast) {
+          canvases.set(surface, {
+            glass: existing?.glass ?? null,
+            cast: makeSlot(canvas),
+          });
+        } else {
+          canvases.set(surface, { glass: makeSlot(canvas), cast: null });
+        }
         post({ type: "attach", surface, canvas: null, cast });
         return;
       }
@@ -368,7 +409,7 @@ export function createRenderClient(options: {
       return () => backdropListeners.delete(listener);
     },
     dispose() {
-      clearTimeout(watchdog);
+      clearWatchdog();
       const closing = worker;
       const canRecycle = closing !== null && !failed && ready && warm === null;
       detachListeners?.();

@@ -29,8 +29,10 @@ export interface Room {
   readonly y: number;
 }
 
+const DEFAULT_REST_ROOM: Room = { x: room.restPx, y: room.restPx };
+
 export function restingRoom(lensHeight: number): Room {
-  if (lensHeight <= 0) return { x: room.restPx, y: room.restPx };
+  if (lensHeight <= 0) return DEFAULT_REST_ROOM;
   const ring = lensReach({ role: "lens", rect: { width: lensHeight, height: lensHeight } });
   return { x: Math.ceil(ring) + room.lensPx.x, y: Math.ceil(ring) + room.lensPx.y };
 }

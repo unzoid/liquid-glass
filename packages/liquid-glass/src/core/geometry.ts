@@ -127,14 +127,17 @@ export function fitRadii(
   const tr = Math.max(0, radii[1]);
   const br = Math.max(0, radii[2]);
   const bl = Math.max(0, radii[3]);
-  const sums = [tl + tr, tr + br, br + bl, bl + tl];
-  const sides = [size.width, size.height, size.width, size.height];
+  const w = size.width;
+  const h = size.height;
   let factor = 1;
-  for (let i = 0; i < 4; i += 1) {
-    const sum = sums[i] ?? 0;
-    const side = sides[i] ?? 0;
-    if (sum > side) factor = Math.min(factor, sum > 0 ? side / sum : 0);
-  }
+  const top = tl + tr;
+  if (top > w) factor = Math.min(factor, top > 0 ? w / top : 0);
+  const right = tr + br;
+  if (right > h) factor = Math.min(factor, right > 0 ? h / right : 0);
+  const bottom = br + bl;
+  if (bottom > w) factor = Math.min(factor, bottom > 0 ? w / bottom : 0);
+  const left = bl + tl;
+  if (left > h) factor = Math.min(factor, left > 0 ? h / left : 0);
   return factor < 1 ? [tl * factor, tr * factor, br * factor, bl * factor] : [tl, tr, br, bl];
 }
 
@@ -153,7 +156,15 @@ export function resolveRadii(
   size: { readonly width: number; readonly height: number },
 ): Radii {
   if (spec === "capsule") return capsuleRadii(size);
-  if (typeof spec === "number") return fitRadii(uniformRadii(spec), size);
+  if (typeof spec === "number") {
+    const r = Math.max(0, spec);
+    const sum = r + r;
+    let factor = 1;
+    if (sum > size.width) factor = Math.min(factor, sum > 0 ? size.width / sum : 0);
+    if (sum > size.height) factor = Math.min(factor, sum > 0 ? size.height / sum : 0);
+    const fitted = factor < 1 ? r * factor : r;
+    return [fitted, fitted, fitted, fitted];
+  }
   return fitRadii(spec, size);
 }
 
@@ -175,35 +186,73 @@ export function concentricRadii(
   const top = inner.y;
   const right = container.width - inner.x - inner.width;
   const bottom = container.height - inner.y - inner.height;
-  const corner = (outer: number, a: number, b: number) => Math.max(0, outer - Math.max(a, b, 0));
-  const follow = [
-    corner(containerRadii[0], top, left),
-    corner(containerRadii[1], top, right),
-    corner(containerRadii[2], bottom, right),
-    corner(containerRadii[3], bottom, left),
-  ];
-  const radii = follow.map((r, i) => Math.max(r, own[i] ?? 0));
+  const f0 = Math.max(0, containerRadii[0] - Math.max(top, left, 0));
+  const f1 = Math.max(0, containerRadii[1] - Math.max(top, right, 0));
+  const f2 = Math.max(0, containerRadii[2] - Math.max(bottom, right, 0));
+  const f3 = Math.max(0, containerRadii[3] - Math.max(bottom, left, 0));
+  const o0 = own[0];
+  const o1 = own[1];
+  const o2 = own[2];
+  const o3 = own[3];
+  let r0 = Math.max(f0, o0);
+  let r1 = Math.max(f1, o1);
+  let r2 = Math.max(f2, o2);
+  let r3 = Math.max(f3, o3);
+  const w = inner.width;
+  const h = inner.height;
   // A side can't hold more curve than its length. A corner following the container keeps its
   // curve and the corner beside it gives way; two following corners share the side.
-  const fit = (a: number, b: number, length: number) => {
-    const ra = radii[a] ?? 0;
-    const rb = radii[b] ?? 0;
-    if (ra + rb <= length) return;
-    const fa = (follow[a] ?? 0) >= ra && ra > (own[a] ?? 0);
-    const fb = (follow[b] ?? 0) >= rb && rb > (own[b] ?? 0);
-    if (fa && !fb) radii[b] = Math.max(0, length - Math.min(ra, length));
-    else if (fb && !fa) radii[a] = Math.max(0, length - Math.min(rb, length));
+  if (r0 + r3 > h) {
+    const fa = f0 >= r0 && r0 > o0;
+    const fb = f3 >= r3 && r3 > o3;
+    if (fa && !fb) r3 = Math.max(0, h - Math.min(r0, h));
+    else if (fb && !fa) r0 = Math.max(0, h - Math.min(r3, h));
     else {
-      const k = length / (ra + rb);
-      radii[a] = ra * k;
-      radii[b] = rb * k;
+      const k = h / (r0 + r3);
+      r0 *= k;
+      r3 *= k;
     }
-    radii[a] = Math.min(radii[a] ?? 0, length);
-    radii[b] = Math.min(radii[b] ?? 0, length);
-  };
-  fit(0, 3, inner.height);
-  fit(1, 2, inner.height);
-  fit(0, 1, inner.width);
-  fit(3, 2, inner.width);
-  return [radii[0] ?? 0, radii[1] ?? 0, radii[2] ?? 0, radii[3] ?? 0];
+    r0 = Math.min(r0, h);
+    r3 = Math.min(r3, h);
+  }
+  if (r1 + r2 > h) {
+    const fa = f1 >= r1 && r1 > o1;
+    const fb = f2 >= r2 && r2 > o2;
+    if (fa && !fb) r2 = Math.max(0, h - Math.min(r1, h));
+    else if (fb && !fa) r1 = Math.max(0, h - Math.min(r2, h));
+    else {
+      const k = h / (r1 + r2);
+      r1 *= k;
+      r2 *= k;
+    }
+    r1 = Math.min(r1, h);
+    r2 = Math.min(r2, h);
+  }
+  if (r0 + r1 > w) {
+    const fa = f0 >= r0 && r0 > o0;
+    const fb = f1 >= r1 && r1 > o1;
+    if (fa && !fb) r1 = Math.max(0, w - Math.min(r0, w));
+    else if (fb && !fa) r0 = Math.max(0, w - Math.min(r1, w));
+    else {
+      const k = w / (r0 + r1);
+      r0 *= k;
+      r1 *= k;
+    }
+    r0 = Math.min(r0, w);
+    r1 = Math.min(r1, w);
+  }
+  if (r3 + r2 > w) {
+    const fa = f3 >= r3 && r3 > o3;
+    const fb = f2 >= r2 && r2 > o2;
+    if (fa && !fb) r2 = Math.max(0, w - Math.min(r3, w));
+    else if (fb && !fa) r3 = Math.max(0, w - Math.min(r2, w));
+    else {
+      const k = w / (r3 + r2);
+      r3 *= k;
+      r2 *= k;
+    }
+    r3 = Math.min(r3, w);
+    r2 = Math.min(r2, w);
+  }
+  return [r0, r1, r2, r3];
 }

@@ -12,16 +12,33 @@ const ZOOM = springCss({ damping: 1, response: 0.42 });
 export function regrid(page: HTMLElement, change: () => void): void {
   const grid = page.querySelector<HTMLElement>(".ph-grid");
   if (!grid) return change();
-  const middle = page.scrollTop + page.clientHeight / 2;
-  const cells = [...grid.children] as HTMLElement[];
-  const inView = (cell: HTMLElement) =>
-    cell.offsetTop + cell.offsetHeight > page.scrollTop - 40 &&
-    cell.offsetTop < page.scrollTop + page.clientHeight + 40;
+  const scrollTop = page.scrollTop;
+  const viewHeight = page.clientHeight;
+  const middle = scrollTop + viewHeight / 2;
+  const children = grid.children;
+  const total = children.length;
+  if (!total) return change();
+  const cols = Number(grid.dataset.columns) || 5;
+  const rows = Math.ceil(total / cols);
+  const gridTop = grid.offsetTop;
+  const rowHeight = grid.offsetHeight / rows || 1;
+  const startRow = Math.max(0, Math.floor((scrollTop - 40 - gridTop) / rowHeight) - 2);
+  const endRow = Math.min(rows, Math.ceil((scrollTop + viewHeight + 40 - gridTop) / rowHeight) + 2);
+  const fromIdx = Math.max(0, startRow * cols - cols);
+  const toIdx = Math.min(total, endRow * cols + cols);
+  const seen: HTMLElement[] = [];
+  for (let i = fromIdx; i < toIdx; i++) {
+    const cell = children[i];
+    if (!(cell instanceof HTMLElement)) continue;
+    const top = cell.offsetTop;
+    if (top + cell.offsetHeight > scrollTop - 40 && top < scrollTop + viewHeight + 40)
+      seen.push(cell);
+  }
   const centre = (cell: HTMLElement) => cell.offsetTop + cell.offsetHeight / 2;
-  const seen = cells.filter(inView);
+  const viewMidX = page.clientWidth / 2;
   const anchor = seen.reduce<HTMLElement | undefined>((best, cell) => {
     const far = (c: HTMLElement) =>
-      Math.hypot(centre(c) - middle, c.offsetLeft + c.offsetWidth / 2 - page.clientWidth / 2);
+      Math.hypot(centre(c) - middle, c.offsetLeft + c.offsetWidth / 2 - viewMidX);
     return !best || far(cell) < far(best) ? cell : best;
   }, undefined);
   if (!anchor) return change();

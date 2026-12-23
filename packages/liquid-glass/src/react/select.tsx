@@ -1,4 +1,4 @@
-import { Children, createContext, isValidElement, useContext, useId, useMemo, useRef } from "react";
+import { Children, createContext, isValidElement, useContext, useId, useMemo } from "react";
 import type { ComponentPropsWithRef, KeyboardEvent, MouseEvent, ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { GlassButton, useActionPress } from "./button";
@@ -129,15 +129,37 @@ export function GlassSelect({
 
 /** The label and icon of the option with `value` among `node`'s descendants, searched as elements. */
 function optionMeta(node: ReactNode, value: string): OptionMeta | undefined {
-  let found: OptionMeta | undefined;
-  Children.forEach(node, (child) => {
-    if (found !== undefined || !isValidElement(child)) return;
-    const props = child.props as Partial<GlassSelectOptionProps>;
-    if (child.type === GlassSelectOption && props.value === value)
-      found = { label: props.children ?? props.textValue ?? value, icon: props.icon };
-    else found = optionMeta(props.children, value);
-  });
-  return found;
+  if (
+    node == null ||
+    typeof node === "boolean" ||
+    typeof node === "string" ||
+    typeof node === "number"
+  )
+    return undefined;
+  if (Array.isArray(node)) {
+    for (let i = 0; i < node.length; i += 1) {
+      const found = optionMeta(node[i], value);
+      if (found !== undefined) return found;
+    }
+    return undefined;
+  }
+  if (!isValidElement(node)) {
+    let found: OptionMeta | undefined;
+    Children.forEach(node, (child) => {
+      if (found === undefined) found = optionMeta(child, value);
+    });
+    return found;
+  }
+  if (
+    node.type === GlassSelectTrigger ||
+    node.type === GlassSelectLabel ||
+    node.type === GlassSelectSeparator
+  )
+    return undefined;
+  const props = node.props as Partial<GlassSelectOptionProps>;
+  if (node.type === GlassSelectOption && props.value === value)
+    return { label: props.children ?? props.textValue ?? value, icon: props.icon };
+  return optionMeta(props.children, value);
 }
 
 export interface GlassSelectTriggerProps extends Omit<GlassButtonProps, "specular" | "value"> {
@@ -303,13 +325,11 @@ export function GlassSelectOption({
   const menu = useMenu("GlassSelectOption");
   const press = useActionPress(disabled, "row");
   const select = useSelect("GlassSelectOption");
-  const row = useRef<HTMLDivElement | null>(null);
-  const mergedRef = useMergedRef<HTMLDivElement>(row, ref);
   const selected = select.value === value;
   return (
     <div
       {...props}
-      ref={mergedRef}
+      ref={ref}
       role="option"
       tabIndex={-1}
       aria-selected={selected}
@@ -333,7 +353,7 @@ export function GlassSelectOption({
         (event: KeyboardEvent<HTMLDivElement>) => {
           if (!event.defaultPrevented && (event.key === "Enter" || event.key === " ")) {
             event.preventDefault();
-            row.current?.click();
+            event.currentTarget.click();
           }
         },
         disabled ? undefined : onKeyDown,

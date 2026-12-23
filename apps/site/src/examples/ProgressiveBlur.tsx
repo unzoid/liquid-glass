@@ -1,3 +1,4 @@
+import { memo, useMemo } from "react";
 import type { CSSProperties } from "react";
 
 /** The least a layer blurs, px: finer ones hardly show, and each costs a phone a pass every frame. */
@@ -33,7 +34,7 @@ interface ProgressiveBlurProps {
  *
  * Adapted from `progressive-blur` by Andrew Prifer (MIT): https://github.com/AndrewPrifer/progressive-blur
  */
-export function ProgressiveBlur({
+export const ProgressiveBlur = memo(function ProgressiveBlur({
   side = "top",
   blur = 20,
   hold = 20,
@@ -41,34 +42,38 @@ export function ProgressiveBlur({
   shown = true,
   className = "",
 }: ProgressiveBlurProps) {
-  const layers = Math.floor(Math.log2(blur / LEAST)) + 1;
-  const step = (100 - hold) / layers;
-  const at = (n: number) => `${(hold + n * step).toFixed(2)}%`;
+  const layerStyles = useMemo<readonly CSSProperties[]>(() => {
+    const layers = Math.floor(Math.log2(blur / LEAST)) + 1;
+    const step = (100 - hold) / layers;
+    const at = (n: number) => `${(hold + n * step).toFixed(2)}%`;
+    return Array.from({ length: layers }, (_, i) => {
+      const filter = `blur(${(blur / 2 ** i).toFixed(2)}px)`;
+      const band =
+        i < 2
+          ? `#000 ${at(i)}, transparent ${at(i + 1)}`
+          : `transparent ${at(i - 2)}, #000 ${at(i - 1)}, #000 ${at(i)}, transparent ${at(i + 1)}`;
+      const mask = `linear-gradient(to ${TO[side]}, ${band})`;
+      return {
+        WebkitBackdropFilter: filter,
+        backdropFilter: filter,
+        WebkitMaskImage: mask,
+        maskImage: mask,
+      } as CSSProperties;
+    });
+  }, [blur, hold, side]);
+
+  const tintStyle = useMemo<CSSProperties | null>(
+    () => (tint ? { background: fade(tint, side) } : null),
+    [side, tint],
+  );
+
   return (
     // The layers fade, not the box: behind a see-through parent there is nothing left to blur.
     <div className={`pb ${className}`} data-shown={shown ? "" : undefined} aria-hidden="true">
-      {Array.from({ length: layers }, (_, i) => {
-        const filter = `blur(${(blur / 2 ** i).toFixed(2)}px)`;
-        const band =
-          i < 2
-            ? `#000 ${at(i)}, transparent ${at(i + 1)}`
-            : `transparent ${at(i - 2)}, #000 ${at(i - 1)}, #000 ${at(i)}, transparent ${at(i + 1)}`;
-        const mask = `linear-gradient(to ${TO[side]}, ${band})`;
-        return (
-          <i
-            key={i}
-            style={
-              {
-                WebkitBackdropFilter: filter,
-                backdropFilter: filter,
-                WebkitMaskImage: mask,
-                maskImage: mask,
-              } as CSSProperties
-            }
-          />
-        );
-      })}
-      {tint && <i style={{ background: fade(tint, side) }} />}
+      {layerStyles.map((style, i) => (
+        <i key={i} style={style} />
+      ))}
+      {tintStyle && <i style={tintStyle} />}
     </div>
   );
-}
+});

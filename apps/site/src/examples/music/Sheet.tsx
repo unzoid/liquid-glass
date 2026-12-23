@@ -54,10 +54,14 @@ export function Sheet({
   const shade = useRef<HTMLDivElement>(null);
   /** Which point of the page the finger holds, from 0 to 1. */
   const hold = useRef({ x: 0, y: 0 });
+  const dims = useRef({ width: 393, height: 852 });
+  const readDims = useCallback(() => {
+    const el = box.current;
+    if (el) dims.current = { width: el.offsetWidth || 393, height: el.offsetHeight || 852 };
+  }, []);
   const [stage] = useState(() =>
     createStage({ out: 0, x: 0, y: 0 }, ({ out, x, y }) => {
-      const width = box.current?.offsetWidth ?? 1;
-      const height = box.current?.offsetHeight ?? 1;
+      const { width, height } = dims.current;
       const away = unit(Math.hypot(x, y) / width);
       const dim = { opacity: 0.4 * unit(out) * (1 - away * 0.7) };
       if (!origin)
@@ -90,19 +94,23 @@ export function Sheet({
    * Rounded while it moves. At rest the screen's own corners do. A page that moves is captured
    * for the glass over it again and again, so its small print is left out of that until it rests.
    */
+  const looseRef = useRef(false);
   const loosen = useCallback((loose: boolean) => {
+    if (looseRef.current === loose) return;
+    looseRef.current = loose;
     for (const part of box.current?.querySelectorAll("[data-fine]") ?? [])
       part.toggleAttribute("data-lg-ignore", loose);
     box.current?.toggleAttribute("data-loose", loose);
   }, []);
 
   useLayoutEffect(() => {
+    readDims();
     stage.draw();
     loosen(true);
     void stage.to({ out: 1 }, OPEN).then(() => loosen(false));
     box.current?.focus({ preventScroll: true });
     return () => stage.stop();
-  }, [loosen, stage]);
+  }, [loosen, readDims, stage]);
 
   const drag = useRef<{ id: number; x: number; y: number; scale: number; on: boolean } | null>(
     null,
@@ -114,15 +122,17 @@ export function Sheet({
   closed.current = onClosed;
   useLayoutEffect(() => {
     if (!closing) return;
+    readDims();
     loosen(true);
     void stage.to({ out: 0, x: 0, y: 0 }, CLOSE, thrown.current).then(() => closed.current());
-  }, [closing, loosen, stage]);
+  }, [closing, loosen, readDims, stage]);
 
   const onDown = (event: PointerEvent<HTMLDivElement>) => {
     const el = event.target as Element;
     if (event.button !== 0 || closing || el.closest(".am-shelf")) return;
     const box = event.currentTarget;
-    const scale = box.getBoundingClientRect().width / box.offsetWidth || 1;
+    dims.current = { width: box.offsetWidth || 393, height: box.offsetHeight || 852 };
+    const scale = box.getBoundingClientRect().width / dims.current.width || 1;
     drag.current = { id: event.pointerId, x: event.clientX, y: event.clientY, scale, on: false };
     tracker.start(event.timeStamp, event.clientX / scale, event.clientY / scale);
   };

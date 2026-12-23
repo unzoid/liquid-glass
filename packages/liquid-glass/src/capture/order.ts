@@ -101,14 +101,45 @@ const STEP = 1024;
 const MIN_GAP = 1e-4;
 const LIMIT = 1e12;
 
+/** Reusable scratch buffers for `assignOrders`, grown on demand to avoid per-commit GC churn. */
+let prevBuf = new Int32Array(256);
+let keepBuf = new Uint8Array(256);
+const tailsBuf: number[] = [];
+
 /**
  * Give every draft an order that increases along `sequence`, keeping as many previous orders as
  * possible. `changed` is called for each draft whose order changed.
  */
 export function assignOrders(sequence: readonly Draft[], changed: (draft: Draft) => void): void {
   const n = sequence.length;
-  const tails: number[] = [];
-  const previous = new Int32Array(n).fill(-1);
+  if (n === 0) return;
+
+  // Fast path: removals and culls leave the remaining drafts strictly increasing in order.
+  let prevOrder = Number.NEGATIVE_INFINITY;
+  let alreadySorted = true;
+  for (let i = 0; i < n; i += 1) {
+    const order = sequence[i]?.order ?? Number.NaN;
+    if (!Number.isFinite(order) || Math.abs(order) > LIMIT || order <= prevOrder) {
+      alreadySorted = false;
+      break;
+    }
+    prevOrder = order;
+  }
+  if (alreadySorted) return;
+
+  if (prevBuf.length < n) {
+    let cap = prevBuf.length;
+    while (cap < n) cap *= 2;
+    prevBuf = new Int32Array(cap);
+    keepBuf = new Uint8Array(cap);
+  }
+  const previous = prevBuf;
+  const keep = keepBuf;
+  previous.fill(-1, 0, n);
+  keep.fill(0, 0, n);
+  const tails = tailsBuf;
+  tails.length = 0;
+
   for (let index = 0; index < n; index += 1) {
     const order = sequence[index]?.order ?? Number.NaN;
     if (!Number.isFinite(order) || Math.abs(order) > LIMIT) continue;
@@ -122,13 +153,13 @@ export function assignOrders(sequence: readonly Draft[], changed: (draft: Draft)
     if (lo > 0) previous[index] = tails[lo - 1] ?? -1;
     tails[lo] = index;
   }
-  const keep = new Uint8Array(n);
   for (
     let at = tails.length ? (tails[tails.length - 1] ?? -1) : -1;
     at >= 0;
     at = previous[at] ?? -1
   )
     keep[at] = 1;
+  tails.length = 0;
 
   const set = (draft: Draft, order: number) => {
     if (draft.order !== order) {

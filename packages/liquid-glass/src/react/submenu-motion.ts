@@ -12,6 +12,7 @@ export const STACK_INSET = 6;
 /** How long choosing a row takes to put the whole stack away, ms. */
 export const DISMISS_MS = 84;
 const RECEDE = 0.03125;
+const DISMISS_CURVE: readonly [number, number, number, number] = [0.22, 0.62, 0.34, 1];
 
 const clamp01 = (v: number) => Math.min(1, Math.max(0, v));
 const smooth = (v: number) => {
@@ -115,6 +116,9 @@ export function animateSubmenu({
     scene.invalidate(parent);
   };
   const follower = createGlassFollower<SubmenuFrame>();
+  let lastMaskOpacity: string | null = null;
+  let lastRowOpacity: string | null = null;
+  let lastMaskClip: string | null = null;
   const draw = (frame: SubmenuFrame) => {
     const at = geometry.current;
     if (!at) return;
@@ -128,10 +132,24 @@ export function animateSubmenu({
     if (!shown) return;
     const { x, y, width, height } = shown.box;
     const { panel } = at;
-    mask.style.opacity = String(shown.rows);
+    const nextMaskOpacity = String(shown.rows);
+    if (nextMaskOpacity !== lastMaskOpacity) {
+      lastMaskOpacity = nextMaskOpacity;
+      mask.style.opacity = nextMaskOpacity;
+    }
     // Not quite in the same place, so they overlap only briefly.
-    if (row) row.style.opacity = String(clamp01(1 - 2 * shown.rows));
-    mask.style.clipPath = `inset(${y}px ${panel.width - x - width}px ${panel.height - y - height}px ${x}px round ${shown.corner}px)`;
+    if (row) {
+      const nextRowOpacity = String(clamp01(1 - 2 * shown.rows));
+      if (nextRowOpacity !== lastRowOpacity) {
+        lastRowOpacity = nextRowOpacity;
+        row.style.opacity = nextRowOpacity;
+      }
+    }
+    const nextMaskClip = `inset(${y}px ${panel.width - x - width}px ${panel.height - y - height}px ${x}px round ${shown.corner}px)`;
+    if (nextMaskClip !== lastMaskClip) {
+      lastMaskClip = nextMaskClip;
+      mask.style.clipPath = nextMaskClip;
+    }
   };
   const frameAt = (p: number) =>
     geometry.current && submenuFrame(p, geometry.current, stacked, radius);
@@ -150,7 +168,7 @@ export function animateSubmenu({
     const from = frameAt(depth);
     tick = (now) => {
       const t = clamp01((now - start) / DISMISS_MS);
-      const ease = cubicBezier([0.22, 0.62, 0.34, 1], t);
+      const ease = cubicBezier(DISMISS_CURVE, t);
       const scale = 1 - 0.16 * ease;
       if (from && geometry.current) {
         // About a point near its top, and up a little.

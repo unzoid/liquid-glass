@@ -108,10 +108,22 @@ export function Viewer({
   const at = useRef(index);
   at.current = index;
 
-  const size = useCallback(() => {
+  const stageSize = useRef({
+    width: stage.current?.clientWidth || 393,
+    height: stage.current?.clientHeight || 852,
+  });
+  useLayoutEffect(() => {
     const el = stage.current;
-    return { width: el?.clientWidth ?? 393, height: el?.clientHeight ?? 852 };
+    if (!el) return;
+    const measure = () => {
+      stageSize.current = { width: el.clientWidth || 393, height: el.clientHeight || 852 };
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
   }, [stage]);
+  const size = useCallback(() => stageSize.current, []);
 
   const cellOf = useCallback(
     (key: number): Element | null => {
@@ -418,12 +430,17 @@ export function Viewer({
   const scrub = useRef<{ id: number; x: number; from: number } | null>(null);
 
   const favorite = favorites.has(item.key);
-  const day = item.date.toLocaleDateString("en-US", {
-    month: "long",
-    day: "numeric",
-    year: "numeric",
-  });
-  const time = item.date.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+  const { day, time } = useMemo(
+    () => ({
+      day: item.date.toLocaleDateString("en-US", {
+        month: "long",
+        day: "numeric",
+        year: "numeric",
+      }),
+      time: item.date.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" }),
+    }),
+    [item.date],
+  );
   const { width, height } = size();
   const resting = fit(item.aspect, width, height);
 
@@ -460,7 +477,7 @@ export function Viewer({
                     backgroundImage: `url(${thumbOf(near.picture)})`,
                   }}
                 >
-                  <img src={fullOf(near.picture)} alt="" draggable={false} />
+                  <img src={fullOf(near.picture)} alt="" decoding="async" draggable={false} />
                 </div>
               );
             })}
@@ -474,7 +491,13 @@ export function Viewer({
               className="ph-viewer-picture"
               style={{ backgroundImage: `url(${thumbOf(item.picture)})` }}
             >
-              <img key={item.key} src={fullOf(item.picture)} alt={item.label} draggable={false} />
+              <img
+                key={item.key}
+                src={fullOf(item.picture)}
+                alt={item.label}
+                decoding="async"
+                draggable={false}
+              />
             </div>
           </div>
         </div>

@@ -1,11 +1,11 @@
 import type { Radii, Rect, Rgba, Shape, ShapeRole } from "../protocol";
 
 /** A shape with everything but its role, rect and corners at rest. */
-export const shape = (
+export function shape(
   role: ShapeRole,
   rect: Rect,
   radii: Radii,
-  extra: {
+  extra?: {
     lift?: number;
     expansion?: number;
     magnify?: number;
@@ -17,23 +17,43 @@ export const shape = (
     stretchLabels?: boolean;
     light?: number;
     smoothing?: number;
-  } = {},
-): Shape => ({
-  role,
-  rect,
-  radii,
-  lift: extra.lift ?? 0,
-  ...(extra.expansion === undefined ? {} : { expansion: extra.expansion }),
-  magnify: extra.magnify ?? 1,
-  alpha: extra.alpha ?? 1,
-  merge: extra.merge ?? 0,
-  tint: extra.tint ?? null,
-  light: extra.light ?? 0,
-  ...(extra.stretchLabels && { stretchLabels: true }),
-  ...(extra.selectionColor && { selectionColor: extra.selectionColor }),
-  ...(extra.selectionLens && { selectionLens: extra.selectionLens }),
-  ...(extra.smoothing === undefined ? {} : { smoothing: extra.smoothing }),
-});
+  },
+): Shape {
+  const result: {
+    role: ShapeRole;
+    rect: Rect;
+    radii: Radii;
+    lift: number;
+    expansion?: number;
+    magnify: number;
+    alpha: number;
+    merge: number;
+    tint: Rgba | null;
+    light: number;
+    stretchLabels?: boolean;
+    selectionColor?: Rgba;
+    selectionLens?: Shape["selectionLens"];
+    smoothing?: number;
+  } = {
+    role,
+    rect,
+    radii,
+    lift: extra?.lift ?? 0,
+    magnify: extra?.magnify ?? 1,
+    alpha: extra?.alpha ?? 1,
+    merge: extra?.merge ?? 0,
+    tint: extra?.tint ?? null,
+    light: extra?.light ?? 0,
+  };
+  if (extra) {
+    if (extra.expansion !== undefined) result.expansion = extra.expansion;
+    if (extra.stretchLabels) result.stretchLabels = true;
+    if (extra.selectionColor) result.selectionColor = extra.selectionColor;
+    if (extra.selectionLens) result.selectionLens = extra.selectionLens;
+    if (extra.smoothing !== undefined) result.smoothing = extra.smoothing;
+  }
+  return result;
+}
 
 /** Shapes that differ by less than this are the same frame; nothing needs posting. */
 export function sameShapes(a: readonly Shape[], b: readonly Shape[], epsilon = 1e-3): boolean {

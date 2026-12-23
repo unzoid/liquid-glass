@@ -13,18 +13,24 @@ export interface FixedFrame {
 
 const set = (value: string | undefined) => !!value && value !== "none";
 
+const WILL_CHANGE_RE = /transform|translate|rotate|scale|perspective|filter/;
+const CONTAIN_RE = /paint|layout|strict|content/;
+
 function containsFixed(style: CSSStyleDeclaration): boolean {
-  return (
+  if (
     set(style.transform) ||
     set(style.translate) ||
     set(style.rotate) ||
     set(style.scale) ||
     set(style.perspective) ||
     set(style.filter) ||
-    set(style.getPropertyValue("backdrop-filter")) ||
-    /transform|translate|rotate|scale|perspective|filter/.test(style.willChange ?? "") ||
-    /paint|layout|strict|content/.test(style.contain ?? "")
-  );
+    set(style.getPropertyValue("backdrop-filter"))
+  )
+    return true;
+  const willChange = style.willChange;
+  if (willChange && willChange !== "auto" && WILL_CHANGE_RE.test(willChange)) return true;
+  const contain = style.contain;
+  return !!contain && contain !== "none" && CONTAIN_RE.test(contain);
 }
 
 /** The ancestor that `position: fixed` in `node` is relative to. Null: the window. */

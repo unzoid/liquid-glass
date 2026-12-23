@@ -606,7 +606,11 @@ export function MenuPopup(props: PanelProps & { container?: HTMLElement | null }
   const menu = useMenu("GlassMenuPopup");
   const scene = useContext(SceneContext);
   const parent = useContext(PanelContainer);
+  const [shown, setShown] = useState(menu.open);
+  if (menu.open && !shown) setShown(true);
+  const exit = useCallback(() => setShown(false), []);
   const { container, ...rest } = props;
+  if (!shown) return null;
   // A submenu beside its row renders over the page too: inside its menu's scrolling content,
   // the content's mask and clipping would hide it, and its open motion would move it.
   const target =
@@ -619,7 +623,7 @@ export function MenuPopup(props: PanelProps & { container?: HTMLElement | null }
   return createPortal(
     <GroupContext value={null}>
       <PanelContainer value={target}>
-        <MenuPanel {...rest} />
+        <MenuPanel {...rest} onExited={exit} />
       </PanelContainer>
     </GroupContext>,
     target,
@@ -646,14 +650,14 @@ function MenuPanel({
   role = "menu",
   alignItem = false,
   keepTrigger = false,
+  onExited,
   ...props
-}: PanelProps) {
+}: PanelProps & { onExited: () => void }) {
   const menu = useMenu("GlassMenuPopup");
   const scene = useGlassScene();
   const auto = sideProp === "auto";
   const side = sideProp === "auto" ? "bottom" : sideProp;
   const panel = useRef<HTMLDivElement | null>(null);
-  const [shown, setShown] = useState(menu.open);
   const [active, setActive] = useState<HTMLElement | null>(null);
   /** Whether the menu is open now, for timers that outlive a render. */
   const openRef = useRef(menu.open);
@@ -701,8 +705,6 @@ function MenuPanel({
       (item) => item.closest("[data-lg-menu-popup]") === node,
     );
   const progress = useRef(createSpring());
-
-  if (menu.open && !shown) setShown(true);
 
   const content = useRef<HTMLDivElement | null>(null);
   const clip = useRef<HTMLDivElement | null>(null);
@@ -819,7 +821,9 @@ function MenuPanel({
       }
     }
     // Before measuring: a panel may be at least as wide as its trigger.
-    node.style.setProperty("--lg-anchor-width", `${anchor.width}px`);
+    const anchorWidth = `${anchor.width}px`;
+    if (node.style.getPropertyValue("--lg-anchor-width") !== anchorWidth)
+      node.style.setProperty("--lg-anchor-width", anchorWidth);
     const size = { width: node.offsetWidth, height: Math.min(maxHeight, inner.scrollHeight) };
     const rtl = getComputedStyle(node).direction === "rtl";
     const logical =
@@ -872,10 +876,13 @@ function MenuPanel({
       }
     }
     const top = Math.round(placedTop);
-    node.style.left = `${left}px`;
-    node.style.top = `${top}px`;
-    node.style.maxHeight = `${Math.floor(next.maxHeight)}px`;
-    node.dataset.side = next.side;
+    const nextLeft = `${left}px`;
+    const nextTop = `${top}px`;
+    const nextMaxHeight = `${Math.floor(next.maxHeight)}px`;
+    if (node.style.left !== nextLeft) node.style.left = nextLeft;
+    if (node.style.top !== nextTop) node.style.top = nextTop;
+    if (node.style.maxHeight !== nextMaxHeight) node.style.maxHeight = nextMaxHeight;
+    if (node.dataset.side !== next.side) node.dataset.side = next.side;
     const panelRect = { x: 0, y: 0, width: size.width, height: Math.floor(next.maxHeight) };
     const source = pill ?? anchor;
     let buttonRect: Rect = { ...source, x: source.x - left, y: source.y - top };
@@ -921,16 +928,15 @@ function MenuPanel({
   const portals = useContext(PopoverPortals);
   useIsomorphicLayoutEffect(() => {
     const node = panel.current;
-    if (!shown || !portals || !node || menu.point) return;
+    if (!portals || !node || menu.point) return;
     portals.add(node);
     return () => {
       portals.delete(node);
     };
-  }, [shown, portals, menu.point]);
+  }, [portals, menu.point]);
 
   // Placed before it paints, and again whenever the page under it moves or it changes size.
   useIsomorphicLayoutEffect(() => {
-    if (!shown) return;
     container.current = undefined;
     place();
     let frame = 0;
@@ -941,7 +947,7 @@ function MenuPanel({
         place();
       });
     };
-    window.addEventListener("resize", again);
+    window.addEventListener("resize", again, { passive: true });
     window.addEventListener("scroll", again, { capture: true, passive: true });
     const observer =
       typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => again()) : null;
@@ -955,7 +961,7 @@ function MenuPanel({
       window.removeEventListener("scroll", again, { capture: true });
       observer?.disconnect();
     };
-  }, [shown, place, menu.trigger]);
+  }, [place, menu.trigger]);
 
   const popupTint = useRef(tint);
   useIsomorphicLayoutEffect(() => {
@@ -963,7 +969,7 @@ function MenuPanel({
   }, [tint]);
 
   useIsomorphicLayoutEffect(() => {
-    if (menu.sub || !shown) return;
+    if (menu.sub) return;
     const node = panel.current;
     const mask = clip.current;
     const inner = content.current;
@@ -997,7 +1003,7 @@ function MenuPanel({
       popupTint,
       onClosed() {
         morph.current = null;
-        setShown(false);
+        onExited();
       },
     });
   }, [
@@ -1005,7 +1011,6 @@ function MenuPanel({
     menu.sub,
     menu.trigger,
     menu.point,
-    shown,
     scene,
     radius,
     surface,
@@ -1013,6 +1018,7 @@ function MenuPanel({
     role,
     setOpenSub,
     keepTrigger,
+    onExited,
   ]);
 
   useIsomorphicLayoutEffect(() => {
@@ -1021,18 +1027,18 @@ function MenuPanel({
     return () => {
       if (trigger) resetTrigger(trigger);
     };
-  }, [menu.sub, menu.trigger, shown]);
+  }, [menu.sub, menu.trigger]);
 
   // The back row repeats the trigger. Keep just one copy visible through dismissal.
   useIsomorphicLayoutEffect(() => {
     const row = menu.trigger.current;
-    if (!shown || !menu.stacked || !row || !scene?.controllers) return;
+    if (!menu.stacked || !row || !scene?.controllers) return;
     row.setAttribute("data-lg-stack-source", "");
     return () => row.removeAttribute("data-lg-stack-source");
-  }, [menu.stacked, menu.trigger, shown, scene]);
+  }, [menu.stacked, menu.trigger, scene]);
 
   useIsomorphicLayoutEffect(() => {
-    if (!menu.sub || !shown) return;
+    if (!menu.sub) return;
     if (menu.open && scene?.controllers && !scene.error && !surface) return;
     const node = panel.current;
     if (!node) return;
@@ -1067,7 +1073,7 @@ function MenuPanel({
           labels,
           row: menu.stacked ? menu.trigger.current : null,
           radius,
-          onClosed: () => setShown(false),
+          onClosed: onExited,
         });
       }
     }
@@ -1092,7 +1098,7 @@ function MenuPanel({
         draw(t);
         if (t < 1) return true;
         springSet(state, 0);
-        setShown(false);
+        onExited();
         return false;
       });
       return () => {
@@ -1131,7 +1137,7 @@ function MenuPanel({
         surface?.setShapes([], "stack");
         if (clip.current) clip.current.style.clipPath = "";
       }
-      if (!menu.open) setShown(false);
+      if (!menu.open) onExited();
       return;
     }
     springTo(state, target, params);
@@ -1142,7 +1148,7 @@ function MenuPanel({
       if (!moving) {
         releaseParent();
         if (menu.open && menu.stacked) surface?.setShapes([], "stack");
-        if (!menu.open) setShown(false);
+        if (!menu.open) onExited();
         return false;
       }
       return true;
@@ -1160,10 +1166,10 @@ function MenuPanel({
     menu.sub,
     menu.stacked,
     menu.trigger,
-    shown,
     scene,
     surface,
     radius,
+    onExited,
   ]);
 
   const covered = menu.open && sub.stacked;
@@ -1220,8 +1226,8 @@ function MenuPanel({
     const away = () => {
       if (!menu.sub && !document.hasFocus()) menu.setOpen(false);
     };
-    document.addEventListener("pointerdown", outside, true);
-    window.addEventListener("blur", away);
+    document.addEventListener("pointerdown", outside, { capture: true, passive: true });
+    window.addEventListener("blur", away, { passive: true });
     return () => {
       document.removeEventListener("pointerdown", outside, true);
       window.removeEventListener("blur", away);
@@ -1239,8 +1245,6 @@ function MenuPanel({
     setActive(null);
     setOpenSub(null);
   }, [menu.open, setOpenSub]);
-
-  if (!shown) return null;
 
   const keyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     const node = panel.current;

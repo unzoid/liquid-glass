@@ -15,9 +15,12 @@ interface Info {
   readonly z: number;
 }
 
-const zApplies = (style: CSSStyleDeclaration, parent: CSSStyleDeclaration | null): boolean =>
-  style.position !== "static" ||
-  (parent !== null && /^(inline-)?(flex|grid)$/.test(parent.display));
+const zApplies = (style: CSSStyleDeclaration, parent: CSSStyleDeclaration | null): boolean => {
+  if (style.position !== "static") return true;
+  if (parent === null) return false;
+  const d = parent.display;
+  return d === "flex" || d === "inline-flex" || d === "grid" || d === "inline-grid";
+};
 
 function createsContext(
   element: Element,
@@ -27,7 +30,7 @@ function createsContext(
   if (element === element.ownerDocument.documentElement) return true;
   if (style.position === "fixed" || style.position === "sticky") return true;
   if (style.zIndex !== "auto" && zApplies(style, parent)) return true;
-  if (parseFloat(style.opacity) < 1) return true;
+  if (style.opacity !== "1" && parseFloat(style.opacity) < 1) return true;
   if (
     style.transform !== "none" ||
     style.translate !== "none" ||
@@ -38,13 +41,20 @@ function createsContext(
   if (style.filter !== "none" || (style.backdropFilter ?? "none") !== "none") return true;
   if (style.clipPath !== "none" || (style.maskImage ?? "none") !== "none") return true;
   if (style.mixBlendMode !== "normal" || style.isolation === "isolate") return true;
-  if (/\b(transform|opacity|filter|translate|rotate|scale)\b/.test(style.willChange)) return true;
-  if (/\b(layout|paint|strict|content)\b/.test(style.contain)) return true;
+  if (
+    style.willChange !== "auto" &&
+    /\b(transform|opacity|filter|translate|rotate|scale)\b/.test(style.willChange)
+  )
+    return true;
+  if (style.contain !== "none" && /\b(layout|paint|strict|content)\b/.test(style.contain))
+    return true;
   if (style.containerType === "size" || style.containerType === "inline-size") return true;
   return false;
 }
 
 export function rankSurfaces(surfaces: readonly HTMLElement[]): Map<HTMLElement, number> {
+  if (surfaces.length === 0) return new Map();
+  if (surfaces.length === 1) return new Map([[surfaces[0]!, 1]]);
   const infos = new Map<Element, Info>();
   const styles = new Map<Element, CSSStyleDeclaration>();
   const styleOf = (element: Element) => {

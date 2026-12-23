@@ -15,9 +15,11 @@ import {
   SurfaceContext,
   capturePointer,
   chain,
+  containerBasis,
   pointIn,
+  pointInBasis,
   prefersReducedMotion,
-  rectIn,
+  rectInBasis,
   useClickGuard,
   useControllable,
   useDragPad,
@@ -27,6 +29,7 @@ import {
   useIsomorphicLayoutEffect,
   useMergedRef,
   useSurfaceMotion,
+  type ContainerBasis,
 } from "./hooks";
 
 interface SegmentedContext {
@@ -79,9 +82,28 @@ export interface GlassSegmentedProps extends Omit<
 
 const segmentSelector = "[data-lg-segment]";
 
-// Here rather than from core/, which the React entry loads only with the engine.
-const contains = (r: Rect, x: number, y: number): boolean =>
-  x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height;
+function isInternalNode(node: Node): boolean {
+  return (
+    node instanceof HTMLElement &&
+    (node.tagName === "CANVAS" ||
+      node.hasAttribute("data-lg-ignore") ||
+      node.hasAttribute("data-lg-canvas"))
+  );
+}
+
+function hasRelevantSegmentMutation(records: readonly MutationRecord[]): boolean {
+  for (let i = 0; i < records.length; i += 1) {
+    const record = records[i]!;
+    if (record.type === "attributes") return true;
+    for (let j = 0; j < record.addedNodes.length; j += 1) {
+      if (!isInternalNode(record.addedNodes[j]!)) return true;
+    }
+    for (let j = 0; j < record.removedNodes.length; j += 1) {
+      if (!isInternalNode(record.removedNodes[j]!)) return true;
+    }
+  }
+  return false;
+}
 
 /**
  * A segmented control or tab bar. The selected segment sits on a glass pill; pressing lifts it
@@ -159,6 +181,7 @@ export function GlassSegmented({
   /** Each segment's resting pill, as the lens has them. */
   const slots = useRef<readonly Rect[]>([]);
   const pointer = useRef<number | null>(null);
+  const pointerBasis = useRef<ContainerBasis | null>(null);
   const hovered = useRef<number | null>(null);
   const clickGuard = useClickGuard();
   const valueRef = useRef(value);
@@ -166,11 +189,16 @@ export function GlassSegmented({
     valueRef.current = value;
   }, [value]);
 
+  const radiusKey = Array.isArray(radius) ? radius.join(",") : radius;
+  const segmentRadiusKey = Array.isArray(segmentRadius) ? segmentRadius.join(",") : segmentRadius;
+  const radiusRef = useRef({ radius, segmentRadius });
+  useIsomorphicLayoutEffect(() => {
+    radiusRef.current = { radius, segmentRadius };
+  });
+
   // Still, the lens sleeps until input, a new layout or new props wake it.
-  const wake = useSurfaceMotion(
-    surface,
-    "lens",
-    (now, dt, handle) => {
+  const motionStep = useCallback(
+    (now: number, dt: number, handle: { update(options: { overhangY: undefined }): void }) => {
       const machine = machineRef.current;
       const layout = layoutRef.current?.layout;
       if (!machine || !layout || !engine) return { shapes: [], moving: false };
@@ -179,20 +207,23 @@ export function GlassSegmented({
       // ancestor or a pointer added during the drag can also take a gesture
       // past one screen. Restore the full margin once, before posting the
       // first such frame, and keep it through recoil and subsequent presses.
-      if (
-        !fullRoom &&
-        overhangY > 0 &&
-        overhangY < overhang &&
-        [frame.bar, frame.lens].some(
-          (r) => r.y < -overhangY || r.y + r.height > layout.bar.height + overhangY,
-        )
-      ) {
-        handle.update({ overhangY: undefined });
-        setFullRoom(true);
+      if (!fullRoom && overhangY > 0 && overhangY < overhang) {
+        const limitBottom = layout.bar.height + overhangY;
+        const barR = frame.bar;
+        const lensR = frame.lens;
+        if (
+          barR.y < -overhangY ||
+          barR.y + barR.height > limitBottom ||
+          lensR.y < -overhangY ||
+          lensR.y + lensR.height > limitBottom
+        ) {
+          handle.update({ overhangY: undefined });
+          setFullRoom(true);
+        }
       }
       const shapes = engine.lensShapes(frame, {
-        bar: radius,
-        segment: segmentRadius ?? null,
+        bar: radiusRef.current.radius,
+        segment: radiusRef.current.segmentRadius ?? null,
         restBar: layout.bar,
         tabBar,
         selectionColor: selectionColor.current,
@@ -202,18 +233,31 @@ export function GlassSegmented({
         ? { shapes: folded.shapes, moving: folded.moving || frame.moving }
         : { shapes, moving: frame.moving };
     },
-    "still",
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [engine, fullRoom, overhangY, overhang, radiusKey, segmentRadiusKey, tabBar, fold],
   );
+  const wake = useSurfaceMotion(surface, "lens", motionStep, "still", {
+    wakeIf: () => !!fold?.current,
+  });
 
   const measure = useCallback((): { layout: LensLayout; values: string[] } | null => {
     if (!bar) return null;
     const items = [...bar.querySelectorAll<HTMLButtonElement>(segmentSelector)].filter(
       (item) => item.closest("[data-lg-segmented]") === bar,
     );
+    const barBox = bar.getBoundingClientRect();
+    const barW = bar.offsetWidth;
+    const barH = bar.offsetHeight;
+    const basis: ContainerBasis = {
+      left: barBox.left,
+      top: barBox.top,
+      sx: barW / (barBox.width || 1),
+      sy: barH / (barBox.height || 1),
+    };
     const measured = {
       layout: {
-        bar: { x: 0, y: 0, width: bar.offsetWidth, height: bar.offsetHeight },
-        segments: items.map((item) => rectIn(item, bar)),
+        bar: { x: 0, y: 0, width: barW, height: barH },
+        segments: items.map((item) => rectInBasis(item, basis)),
         disabled: items.map((item) => item.disabled),
         dpr: window.devicePixelRatio || 1,
       },
@@ -300,7 +344,8 @@ export function GlassSegmented({
       for (const item of bar.querySelectorAll(segmentSelector)) resize.observe(item);
     };
     observeAll();
-    const mutations = new MutationObserver(() => {
+    const mutations = new MutationObserver((records) => {
+      if (!hasRelevantSegmentMutation(records)) return;
       observeAll();
       relayout();
     });
@@ -344,10 +389,13 @@ export function GlassSegmented({
   /** The segment whose column of the bar holds a point, or -1. */
   const segmentUnder = (point: { x: number; y: number }): number => {
     const layout = layoutRef.current?.layout;
-    if (!layout) return -1;
-    return layout.segments.findIndex((r) =>
-      contains({ ...r, y: 0, height: layout.bar.height }, point.x, point.y),
-    );
+    if (!layout || point.y < 0 || point.y >= layout.bar.height) return -1;
+    const segs = layout.segments;
+    for (let i = 0; i < segs.length; i += 1) {
+      const r = segs[i]!;
+      if (point.x >= r.x && point.x < r.x + r.width) return i;
+    }
+    return -1;
   };
 
   /** The segment under a point, or the nearest one along the bar; null for a disabled one. */
@@ -404,6 +452,7 @@ export function GlassSegmented({
     const machine = machineRef.current;
     if (!disabled || !machine?.touching) return;
     pointer.current = null;
+    pointerBasis.current = null;
     machine.release(false);
     wake();
   }, [disabled, wake]);
@@ -419,11 +468,15 @@ export function GlassSegmented({
   // Roving focus: with no segment selected, the first enabled one takes the tab stop.
   useIsomorphicLayoutEffect(() => {
     if (!bar) return;
-    const items = [...bar.querySelectorAll<HTMLButtonElement>(segmentSelector)];
-    if (items.some((item) => item.tabIndex === 0)) return;
-    const first = items.find((item) => !item.disabled);
+    const items = bar.querySelectorAll<HTMLButtonElement>(segmentSelector);
+    let first: HTMLButtonElement | null = null;
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i]!;
+      if (item.tabIndex === 0) return;
+      if (!first && !item.disabled) first = item;
+    }
     if (first) first.tabIndex = 0;
-  });
+  }, [bar, value, disabled, children]);
 
   const keyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.defaultPrevented || !bar) return;
@@ -481,14 +534,18 @@ export function GlassSegmented({
             return;
           if (padded && event.pointerType === "touch") return;
           hover(null);
-          if (!press(pointIn(event, bar))) return;
+          const basis = containerBasis(bar);
+          if (!press(pointInBasis(event, basis))) return;
           pointer.current = event.pointerId;
+          pointerBasis.current = basis;
           capturePointer(bar, event.pointerId);
         }, onPointerDown)}
         onPointerMove={chain((event: PointerEvent<HTMLDivElement>) => {
           if (!bar) return;
-          if (event.pointerId === pointer.current) move(pointIn(event, bar));
-          else if (
+          if (event.pointerId === pointer.current) {
+            const basis = pointerBasis.current;
+            move(basis ? pointInBasis(event, basis) : pointIn(event, bar));
+          } else if (
             !floating &&
             event.pointerType === "mouse" &&
             pointer.current === null &&
@@ -502,16 +559,19 @@ export function GlassSegmented({
         onPointerUp={chain((event: PointerEvent<HTMLDivElement>) => {
           if (event.pointerId !== pointer.current) return;
           pointer.current = null;
+          pointerBasis.current = null;
           release(true);
         }, onPointerUp)}
         onPointerCancel={chain((event: PointerEvent<HTMLDivElement>) => {
           if (event.pointerId !== pointer.current) return;
           pointer.current = null;
+          pointerBasis.current = null;
           release(false);
         }, onPointerCancel)}
         onLostPointerCapture={chain((event: PointerEvent<HTMLDivElement>) => {
           if (event.pointerId !== pointer.current) return;
           pointer.current = null;
+          pointerBasis.current = null;
           release(false);
         }, onLostPointerCapture)}
       >

@@ -145,13 +145,26 @@ export function createSliderMachine(
         (at + pull * (slider.drift + slider.stretch / 2)) * direction,
         size,
       );
-      return {
-        ...frame,
+      const result: {
+        progress: number;
+        stretch: number;
+        expansion?: number;
+        crossScale?: number;
+        position: number;
+        pull: number;
+        lensOffset: number;
+        moving: boolean;
+      } = {
+        progress: frame.progress,
+        stretch: frame.stretch,
         position: at,
         pull,
         lensOffset: frame.lensOffset ?? 0,
         moving: travel.active || frame.moving,
       };
+      if (frame.expansion !== undefined) result.expansion = frame.expansion;
+      if (frame.crossScale !== undefined) result.crossScale = frame.crossScale;
+      return result;
     },
   };
 }

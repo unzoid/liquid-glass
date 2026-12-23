@@ -33,7 +33,7 @@ export function createDisplayRate(parent: HTMLElement): DisplayRate {
       if (!mark.isConnected) host.append(mark);
     },
     release() {
-      mark.remove();
+      if (mark.isConnected) mark.remove();
     },
     destroy() {
       host.remove();

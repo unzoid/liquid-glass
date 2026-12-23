@@ -9,7 +9,7 @@ import {
   GlassSurface,
   GlassSwitch,
 } from "@moerat/liquid-glass/react";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties } from "react";
 import type { ExampleAppProps } from "../registry";
 import { createStage, springCss } from "../spring";
@@ -144,6 +144,10 @@ export default function MusicApp({ appearance }: ExampleAppProps) {
     return () => void page.style.removeProperty("--app-bg");
   }, [album.tone, appearance]);
 
+  const { start, queue, at } = player;
+  const upcoming = useMemo(() => queue.slice(at + 1, at + 7), [queue, at]);
+  const pickUpcoming = useCallback((i: number) => start(queue, at + 1 + i), [start, queue, at]);
+
   const show = (next: Album) => {
     setUnder(false);
     setClosing(false);
@@ -255,10 +259,7 @@ export default function MusicApp({ appearance }: ExampleAppProps) {
           }}
         />
         <SoundPopover sound={player.sound} onChange={player.setSound} />
-        <QueuePopover
-          tracks={player.queue.slice(player.at + 1, player.at + 7)}
-          onPick={(i) => player.start(player.queue, player.at + 1 + i)}
-        />
+        <QueuePopover tracks={upcoming} onPick={pickUpcoming} />
       </div>
 
       <PlayerBar player={player} onShow={() => show(album)} />
@@ -267,7 +268,7 @@ export default function MusicApp({ appearance }: ExampleAppProps) {
 }
 
 /** A record's sleeve: its picture with the title set on it, at any size. */
-function Sleeve({
+const Sleeve = memo(function Sleeve({
   album,
   small = false,
   out = false,
@@ -286,6 +287,8 @@ function Sleeve({
       <img
         src={`/examples/${small ? "thumb" : "full"}/${album.picture}.webp`}
         alt=""
+        loading={small ? undefined : "lazy"}
+        decoding="async"
         draggable={false}
         style={{ objectPosition: small ? undefined : album.crop }}
       />
@@ -297,7 +300,7 @@ function Sleeve({
       )}
     </span>
   );
-}
+});
 
 /** Three bars that move while it plays. */
 function Bars({ moving }: { readonly moving: boolean }) {
@@ -478,7 +481,7 @@ function Record({
   );
 }
 
-function SoundPopover({
+const SoundPopover = memo(function SoundPopover({
   sound,
   onChange,
 }: {
@@ -535,9 +538,9 @@ function SoundPopover({
       </GlassPopoverPopup>
     </GlassPopover>
   );
-}
+});
 
-function QueuePopover({
+const QueuePopover = memo(function QueuePopover({
   tracks,
   onPick,
 }: {
@@ -574,7 +577,7 @@ function QueuePopover({
       </GlassPopoverPopup>
     </GlassPopover>
   );
-}
+});
 
 function PlayerBar({
   player,

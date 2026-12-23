@@ -37,6 +37,18 @@ function pixelsReadable(source: CanvasImageSource): boolean {
 
 const sameOrigin = (src: string): boolean => {
   if (src.startsWith("data:") || src.startsWith("blob:")) return true;
+  if (src.startsWith("/") && !src.startsWith("//")) return true;
+  const origin = typeof location !== "undefined" ? location.origin : "";
+  if (origin && origin !== "null" && src.startsWith(origin)) {
+    const next = src.charCodeAt(origin.length);
+    if (
+      src.length === origin.length ||
+      next === 47 /* / */ ||
+      next === 63 /* ? */ ||
+      next === 35 /* # */
+    )
+      return true;
+  }
   try {
     return new URL(src, location.href).origin === location.origin;
   } catch {
@@ -157,9 +169,16 @@ export function fitObject(
       break;
     }
   }
-  const [px = "50%", py = "50%"] = splitTop(position, " ");
-  const ox = content.x + positionAlong(px, content.width - width, zoom);
-  const oy = content.y + positionAlong(py, content.height - height, zoom);
+  let ox: number;
+  let oy: number;
+  if (position === "50% 50%") {
+    ox = content.x + (content.width - width) * 0.5;
+    oy = content.y + (content.height - height) * 0.5;
+  } else {
+    const [px = "50%", py = "50%"] = splitTop(position, " ");
+    ox = content.x + positionAlong(px, content.width - width, zoom);
+    oy = content.y + positionAlong(py, content.height - height, zoom);
+  }
   const x0 = Math.max(content.x, ox);
   const y0 = Math.max(content.y, oy);
   const x1 = Math.min(content.x + content.width, ox + width);
@@ -211,6 +230,23 @@ export function naturalSize(
   return { width: Math.max(1, content.width), height: Math.max(1, content.height), vector: true };
 }
 
+let fallbackCanvas: OffscreenCanvas | null = null;
+let fallbackContext: OffscreenCanvasRenderingContext2D | null = null;
+
+const PREMULTIPLY_ONLY: ImageBitmapOptions = { premultiplyAlpha: "premultiply" };
+
+function matchesNativeSize(
+  source: HTMLImageElement | HTMLVideoElement | HTMLCanvasElement,
+  width: number,
+  height: number,
+): boolean {
+  if (source instanceof HTMLImageElement)
+    return source.naturalWidth === width && source.naturalHeight === height;
+  if (source instanceof HTMLVideoElement)
+    return source.videoWidth === width && source.videoHeight === height;
+  return source.width === width && source.height === height;
+}
+
 /** Decode an element into a premultiplied bitmap of the given size. */
 export async function bitmapOf(
   source: HTMLImageElement | HTMLVideoElement | HTMLCanvasElement,
@@ -218,12 +254,17 @@ export async function bitmapOf(
   height: number,
 ): Promise<ImageBitmap | null> {
   try {
-    const bitmap = await createImageBitmap(source, {
-      resizeWidth: width,
-      resizeHeight: height,
-      resizeQuality: "high",
-      premultiplyAlpha: "premultiply",
-    });
+    const bitmap = await createImageBitmap(
+      source,
+      matchesNativeSize(source, width, height)
+        ? PREMULTIPLY_ONLY
+        : {
+            resizeWidth: width,
+            resizeHeight: height,
+            resizeQuality: "high",
+            premultiplyAlpha: "premultiply",
+          },
+    );
     // A canvas or video can hold pixels from another origin: such a bitmap can't go to the worker.
     if (source instanceof HTMLImageElement || pixelsReadable(bitmap)) return bitmap;
     bitmap.close();
@@ -232,11 +273,17 @@ export async function bitmapOf(
   } catch {
     // Some engines refuse SVG images here; drawing them through a canvas works everywhere.
     try {
-      const canvas = new OffscreenCanvas(width, height);
-      const context = canvas.getContext("2d");
+      if (!fallbackCanvas) {
+        fallbackCanvas = new OffscreenCanvas(width, height);
+        fallbackContext = fallbackCanvas.getContext("2d");
+      } else {
+        fallbackCanvas.width = width;
+        fallbackCanvas.height = height;
+      }
+      const context = fallbackContext;
       if (!context) return null;
       context.drawImage(source, 0, 0, width, height);
-      const bitmap = snapshot(canvas);
+      const bitmap = snapshot(fallbackCanvas);
       if (pixelsReadable(bitmap)) return bitmap;
       bitmap.close();
       return null;

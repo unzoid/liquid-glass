@@ -1,10 +1,11 @@
-import { useEffect, useId, useMemo } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { RadiusSpec } from "../core/geometry";
 import {
   prefersReducedMotion,
   rectIn,
   useGlassEngine,
   useGlassSurfaceContext,
+  useIsomorphicLayoutEffect,
   useSurfaceMotion,
 } from "./hooks";
 
@@ -39,14 +40,24 @@ export function GlassHighlight({
 }: GlassHighlightProps) {
   const engine = useGlassEngine();
   const surface = useGlassSurfaceContext();
+  // Stay dormant until a target has actually been highlighted (avoids machine + animate +
+  // getAnimations overhead on touch-only mobile toolbars that never receive hover targets).
+  const [activated, setActivated] = useState(target !== null);
+  if (target !== null && !activated) setActivated(true);
+  const targetRef = useRef(target);
+  useIsomorphicLayoutEffect(() => {
+    targetRef.current = target;
+  }, [target]);
   const machine = useMemo(
-    () => engine?.createHighlightMachine({ reducedMotion: prefersReducedMotion }),
-    [engine],
+    () =>
+      activated ? engine?.createHighlightMachine({ reducedMotion: prefersReducedMotion }) : undefined,
+    [engine, activated],
   );
   // Resolved where the pill is drawn, so a theme variable (`var(--danger)`) works as a tint.
   const color = useMemo(
-    () => (tint && engine && surface ? engine.resolveColor(tint, surface.element) : null),
-    [tint, engine, surface],
+    () =>
+      activated && tint && engine && surface ? engine.resolveColor(tint, surface.element) : null,
+    [activated, tint, engine, surface],
   );
   const radiusKey = Array.isArray(radius) ? radius.join(",") : radius;
   const corners = useMemo<RadiusSpec>(() => {
@@ -63,7 +74,7 @@ export function GlassHighlight({
 
   const layer = `highlight${useId()}`;
   const wake = useSurfaceMotion(
-    surface,
+    activated ? surface : null,
     layer,
     (_now, dt, s) => {
       if (!machine || !engine) return { shapes: [], moving: false };
@@ -77,11 +88,12 @@ export function GlassHighlight({
       };
     },
     "layout",
+    { trackLayout: () => targetRef.current !== null },
   );
 
   useEffect(() => {
-    wake();
-  }, [wake, target, corners, concentric, color]);
+    if (activated) wake();
+  }, [activated, wake, target, corners, concentric, color]);
 
   return null;
 }

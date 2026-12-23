@@ -40,14 +40,12 @@ interface ClipState {
   radii: Radii;
 }
 
-/** Where `movedFrom` writes the offsets it compares, grown as scrollers are found. */
-let scratch = new Float32Array(24);
-
 const radiiEqual = (a: Radii, b: Radii) =>
-  a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3];
+  a === b || (a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3]);
 
 export class Frames {
   readonly scrollers = new Map<number, ScrollerState>();
+  private readonly viewport: ScrollerState;
   private readonly scrollerOf = new WeakMap<Element, number>();
   private readonly clips = new Map<number, ClipState>();
   private readonly clipOf = new WeakMap<Element, number>();
@@ -58,7 +56,8 @@ export class Frames {
   private readonly chains = new Map<number, { x: number; y: number }>();
 
   constructor() {
-    this.scrollers.set(VIEWPORT, this.state(VIEWPORT, null, -1, 1));
+    this.viewport = this.state(VIEWPORT, null, -1, 1);
+    this.scrollers.set(VIEWPORT, this.viewport);
     this.scrollers.set(FIXED, this.state(FIXED, null, VIEWPORT, 1));
     this.changedScrollers.add(FIXED);
   }
@@ -113,10 +112,27 @@ export class Frames {
     let y = 0;
     let guard = 0;
     for (let at = id; at >= 0 && guard < 64; guard += 1) {
-      const own = this.own(at);
-      x += own.x;
-      y += own.y;
-      at = this.scrollers.get(at)?.parent ?? -1;
+      if (at !== id) {
+        const anc = this.chains.get(at);
+        if (anc) {
+          x += anc.x;
+          y += anc.y;
+          break;
+        }
+      }
+      const state = this.scrollers.get(at);
+      if (!state) break;
+      if (at === VIEWPORT) {
+        x += scrollX - state.baseX;
+        y += scrollY - state.baseY;
+      } else if (at === FIXED) {
+        x += this.viewport.baseX - scrollX;
+        y += this.viewport.baseY - scrollY;
+      } else if (state.el) {
+        x += (state.el.scrollLeft - state.baseX) * state.zoom;
+        y += (state.el.scrollTop - state.baseY) * state.zoom;
+      }
+      at = state.parent;
     }
     const result = { x, y };
     this.chains.set(id, result);
@@ -218,16 +234,9 @@ export class Frames {
   /** Whether `deltas()` would now differ from `previous`, without making a new array. */
   movedFrom(previous: Float32Array): boolean {
     if (previous.length !== this.scrollers.size * 3) return true;
-    if (scratch.length < previous.length) scratch = new Float32Array(previous.length);
-    this.fillDeltas(scratch);
-    for (let i = 0; i < previous.length; i += 1) if (scratch[i] !== previous[i]) return true;
-    return false;
-  }
-
-  private fillDeltas(out: Float32Array): void {
     const sx = scrollX;
     const sy = scrollY;
-    const viewport = this.scrollers.get(VIEWPORT);
+    const viewport = this.viewport;
     let at = 0;
     for (const state of this.scrollers.values()) {
       let x: number;
@@ -236,8 +245,40 @@ export class Frames {
         x = sx - state.baseX;
         y = sy - state.baseY;
       } else if (state.id === FIXED) {
-        x = viewport ? viewport.baseX - sx : 0;
-        y = viewport ? viewport.baseY - sy : 0;
+        x = viewport.baseX - sx;
+        y = viewport.baseY - sy;
+      } else if (state.el) {
+        x = (state.el.scrollLeft - state.baseX) * state.zoom;
+        y = (state.el.scrollTop - state.baseY) * state.zoom;
+      } else {
+        x = 0;
+        y = 0;
+      }
+      if (
+        previous[at] !== state.id ||
+        previous[at + 1] !== Math.fround(x) ||
+        previous[at + 2] !== Math.fround(y)
+      )
+        return true;
+      at += 3;
+    }
+    return false;
+  }
+
+  private fillDeltas(out: Float32Array): void {
+    const sx = scrollX;
+    const sy = scrollY;
+    const viewport = this.viewport;
+    let at = 0;
+    for (const state of this.scrollers.values()) {
+      let x: number;
+      let y: number;
+      if (state.id === VIEWPORT) {
+        x = sx - state.baseX;
+        y = sy - state.baseY;
+      } else if (state.id === FIXED) {
+        x = viewport.baseX - sx;
+        y = viewport.baseY - sy;
       } else if (state.el) {
         x = (state.el.scrollLeft - state.baseX) * state.zoom;
         y = (state.el.scrollTop - state.baseY) * state.zoom;

@@ -32,18 +32,18 @@ export function createTripwire(tripped: () => void): Tripwire | null {
   marker.setAttribute("data-lg-ignore", "");
   document.body.append(marker);
   let armed = false;
+  let placedTop = 0;
+  let lastHeight = -1;
   const observer = new IntersectionObserver(
     (entries) => {
       if (!armed) return;
-      if (
-        entries.some(
-          (entry) =>
-            entry.intersectionRatio <= (thresholds[0] ?? 0) ||
-            entry.intersectionRatio >= (thresholds[1] ?? 1),
-        )
-      ) {
-        armed = false;
-        tripped();
+      for (let i = 0; i < entries.length; i += 1) {
+        const ratio = entries[i]!.intersectionRatio;
+        if (ratio <= (thresholds[0] ?? 0) || ratio >= (thresholds[1] ?? 1)) {
+          armed = false;
+          tripped();
+          return;
+        }
       }
     },
     { threshold: thresholds },
@@ -54,10 +54,17 @@ export function createTripwire(tripped: () => void): Tripwire | null {
       const reach = reachDevicePixels / (window.devicePixelRatio || 1);
       // The marker's containing block may be offset (a positioned body with a margin), so it is
       // placed by correcting its measured position rather than trusting scrollY.
-      const placed = parseFloat(marker.style.top) || 0;
       const at = marker.getBoundingClientRect().top;
-      marker.style.top = `${placed - at - reach}px`;
-      marker.style.height = `${reach * 2}px`;
+      const nextTop = placedTop - at - reach;
+      const nextHeight = reach * 2;
+      if (nextTop !== placedTop) {
+        placedTop = nextTop;
+        marker.style.top = `${nextTop}px`;
+      }
+      if (nextHeight !== lastHeight) {
+        lastHeight = nextHeight;
+        marker.style.height = `${nextHeight}px`;
+      }
       armed = true;
     },
     destroy() {

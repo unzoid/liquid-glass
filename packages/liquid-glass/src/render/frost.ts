@@ -1,10 +1,12 @@
 import {
+  abortProgram,
   beginProgram,
   createTarget,
   deleteTarget,
   finishProgram,
   drawState,
   type GL,
+  invalidateColor,
   type PendingProgram,
   type Target,
   uniforms,
@@ -41,6 +43,8 @@ const MAX_CELL = 4;
 const CELLS_PER_SIGMA = 2.5;
 /** Most taps to either side of the separable Gaussian (the shader's loop bound). */
 const MAX_TAPS = 16;
+/** Linearly paired taps (2 discrete taps per hardware bilinear fetch). */
+const MAX_PAIRS = MAX_TAPS / 2;
 
 /**
  * The cell size, CSS px, for a frost of `sigma`. A frost too wide for the Gaussian's taps at the
@@ -81,12 +85,19 @@ export interface Frost {
   readonly gamma: number;
 }
 
+export interface LinearKernel {
+  readonly center: number;
+  readonly pairs: number;
+  /** Packed [offset0, weight0, offset1, weight1, ...] for `uKernel` (normalized). */
+  readonly kernel: Float32Array;
+}
+
 interface Entry {
   readonly cell: number;
   readonly sigma: number;
   readonly taps: number;
-  /** The Gaussian's weight for taps 1..MAX_TAPS, as the blur shader used to compute them. */
-  readonly weights: Float32Array;
+  /** Pre-normalized bilinear tap pairs matching `gaussianWeights(sigma)`. */
+  readonly linear: LinearKernel;
   readonly gamma: number;
   readonly width: number;
   readonly height: number;
@@ -110,15 +121,27 @@ interface Scratch {
 /** More separate boxes than this in an entry's validity and it is blurred afresh. */
 const MAX_VALID_BOXES = 12;
 
+const DOWN_UNIFORMS = ["uSource", "uSourceSize", "uCell", "uTaps", "uGamma"] as const;
+const BLUR_UNIFORMS = [
+  "uSource",
+  "uInvSize",
+  "uStep",
+  "uCenterWeight",
+  "uPairs",
+  "uKernel",
+] as const;
+
 export class FrostCache {
-  private readonly down: WebGLProgram;
-  private readonly blur: WebGLProgram;
-  private readonly uDown;
-  private readonly uBlur;
+  private down: WebGLProgram | null = null;
+  private blur: WebGLProgram | null = null;
+  private uDown: Record<(typeof DOWN_UNIFORMS)[number], WebGLUniformLocation | null> | null = null;
+  private uBlur: Record<(typeof BLUR_UNIFORMS)[number], WebGLUniformLocation | null> | null = null;
+  private pending: { down: PendingProgram; blur: PendingProgram } | null;
   private readonly entries = new Map<string, Entry>();
   private readonly scratch = new Map<string, Scratch>();
   private frame = 0;
   private blurSigma = Number.NaN;
+  private blurTaps = -1;
 
   static begin(gl: GL): { down: PendingProgram; blur: PendingProgram } {
     return {
@@ -129,23 +152,38 @@ export class FrostCache {
 
   constructor(
     private readonly gl: GL,
-    pending?: { down: PendingProgram; blur: PendingProgram },
+    pending?: { down: PendingProgram; blur: PendingProgram } | null,
   ) {
-    const started = pending ?? FrostCache.begin(gl);
-    this.down = finishProgram(gl, started.down);
-    this.blur = finishProgram(gl, started.blur);
-    this.uDown = uniforms(gl, this.down, [
-      "uSource",
-      "uSourceSize",
-      "uCell",
-      "uTaps",
-      "uGamma",
-    ] as const);
-    this.uBlur = uniforms(gl, this.blur, ["uSource", "uAxis", "uTaps", "uWeights"] as const);
-    drawState(gl).use(this.down);
-    gl.uniform1i(this.uDown.uSource, 0);
-    drawState(gl).use(this.blur);
-    gl.uniform1i(this.uBlur.uSource, 0);
+    // Keep pending programs unfinished until the first frosted surface actually blurs, so
+    // clear-glass scenes never pay frost shader compile/link time at startup.
+    this.pending = pending ?? null;
+  }
+
+  private ensurePrograms(): {
+    down: WebGLProgram;
+    blur: WebGLProgram;
+    uDown: Record<(typeof DOWN_UNIFORMS)[number], WebGLUniformLocation | null>;
+    uBlur: Record<(typeof BLUR_UNIFORMS)[number], WebGLUniformLocation | null>;
+  } {
+    if (this.down && this.blur && this.uDown && this.uBlur) {
+      return { down: this.down, blur: this.blur, uDown: this.uDown, uBlur: this.uBlur };
+    }
+    const gl = this.gl;
+    const started = this.pending ?? FrostCache.begin(gl);
+    this.pending = null;
+    const down = finishProgram(gl, started.down);
+    const blur = finishProgram(gl, started.blur);
+    const uDown = uniforms(gl, down, DOWN_UNIFORMS);
+    const uBlur = uniforms(gl, blur, BLUR_UNIFORMS);
+    drawState(gl).use(down);
+    gl.uniform1i(uDown.uSource, 0);
+    drawState(gl).use(blur);
+    gl.uniform1i(uBlur.uSource, 0);
+    this.down = down;
+    this.blur = blur;
+    this.uDown = uDown;
+    this.uBlur = uBlur;
+    return { down, blur, uDown, uBlur };
   }
 
   beginFrame(): void {
@@ -183,7 +221,7 @@ export class FrostCache {
         cell,
         sigma: scaled,
         taps,
-        weights: gaussianWeights(scaled),
+        linear: gaussianLinearKernel(scaled, taps),
         gamma,
         width,
         height,
@@ -202,6 +240,7 @@ export class FrostCache {
     entry.usedAt = this.frame;
     if (changed) entry.valid = [];
     entry.signature = source.signature;
+    let freshBlurred = entry.valid.length === 0;
     const pending: Box[] = [];
     for (const box of need) {
       if (isEmpty(box)) continue;
@@ -219,6 +258,7 @@ export class FrostCache {
       let pieces = uncovered(entry.valid, safe);
       if (entry.valid.length + pieces.length > MAX_VALID_BOXES) {
         entry.valid = [];
+        freshBlurred = true;
         pieces = [safe];
       }
       for (const piece of pieces) {
@@ -226,7 +266,7 @@ export class FrostCache {
         entry.valid = joinExact(entry.valid, piece);
       }
     }
-    if (pending.length) this.compute(entry, source, pending, viewport);
+    if (pending.length) this.compute(entry, source, pending, viewport, freshBlurred);
     return entry.frost;
   }
 
@@ -240,12 +280,23 @@ export class FrostCache {
   reset(): void {
     for (const [id, entry] of this.entries) this.free(id, entry);
     this.frame = 0;
+    this.blurSigma = Number.NaN;
+    this.blurTaps = -1;
   }
 
   dispose(): void {
     for (const [id, entry] of this.entries) this.free(id, entry);
-    this.gl.deleteProgram(this.down);
-    this.gl.deleteProgram(this.blur);
+    if (this.down) this.gl.deleteProgram(this.down);
+    if (this.blur) this.gl.deleteProgram(this.blur);
+    if (this.pending) {
+      abortProgram(this.gl, this.pending.down);
+      abortProgram(this.gl, this.pending.blur);
+      this.pending = null;
+    }
+    this.down = null;
+    this.blur = null;
+    this.uDown = null;
+    this.uBlur = null;
   }
 
   /**
@@ -258,8 +309,10 @@ export class FrostCache {
     source: FrostSource,
     cells: Region,
     viewport: { width: number; height: number },
+    freshBlurred: boolean,
   ): void {
     const gl = this.gl;
+    const { down: downProg, blur: blurProg, uDown, uBlur } = this.ensurePrograms();
     const scratch = this.scratchFor(entry.width, entry.height);
     const c = entry.cell;
     const bounds: Box = [0, 0, entry.width, entry.height];
@@ -270,32 +323,41 @@ export class FrostCache {
     state.blend(false);
     state.viewport(0, 0, entry.width, entry.height);
 
-    state.use(this.down);
+    state.use(downProg);
     state.framebuffer(scratch.down.framebuffer);
+    invalidateColor(gl);
     state.texture(0, source.target.texture);
-    state.uniform2f(this.uDown.uSourceSize, source.target.width, source.target.height);
+    state.uniform2f(uDown.uSourceSize, source.target.width, source.target.height);
     const texelsPerCell = (c * source.target.width) / viewport.width;
-    state.uniform1f(this.uDown.uCell, texelsPerCell);
+    state.uniform1f(uDown.uCell, texelsPerCell);
     // Enough bilinear samples to touch every source texel of a cell, at most 8 × 8.
-    state.uniform1i(this.uDown.uTaps, Math.min(8, Math.max(1, Math.ceil(texelsPerCell / 2))));
-    state.uniform1f(this.uDown.uGamma, entry.gamma);
+    state.uniform1i(uDown.uTaps, Math.min(8, Math.max(1, Math.ceil(texelsPerCell / 2))));
+    state.uniform1f(uDown.uGamma, entry.gamma);
     drawRegion(gl, down);
 
-    state.use(this.blur);
-    state.uniform1i(this.uBlur.uTaps, entry.taps);
-    if (this.blurSigma !== entry.sigma) {
-      gl.uniform1fv(this.uBlur.uWeights, entry.weights);
+    const invW = 1 / entry.width;
+    const invH = 1 / entry.height;
+    const { center, pairs, kernel } = entry.linear;
+    state.use(blurProg);
+    state.uniform2f(uBlur.uInvSize, invW, invH);
+    state.uniform1f(uBlur.uCenterWeight, center);
+    state.uniform1i(uBlur.uPairs, pairs);
+    if (this.blurSigma !== entry.sigma || this.blurTaps !== entry.taps) {
+      gl.uniform2fv(uBlur.uKernel, kernel, 0, pairs * 2);
       this.blurSigma = entry.sigma;
+      this.blurTaps = entry.taps;
     }
 
     state.framebuffer(scratch.across.framebuffer);
+    invalidateColor(gl);
     state.texture(0, scratch.down.texture);
-    gl.uniform2i(this.uBlur.uAxis, 1, 0);
+    state.uniform2f(uBlur.uStep, invW, 0);
     drawRegion(gl, across);
 
     state.framebuffer(entry.blurred.framebuffer);
+    if (freshBlurred) invalidateColor(gl);
     state.texture(0, scratch.across.texture);
-    gl.uniform2i(this.uBlur.uAxis, 0, 1);
+    state.uniform2f(uBlur.uStep, 0, invH);
     drawRegion(gl, cells);
   }
 
@@ -339,6 +401,35 @@ export function gaussianWeights(sigma: number): Float32Array {
     weights[tap - 1] = Math.exp(exponent);
   }
   return weights;
+}
+
+/**
+ * Pair adjacent discrete Gaussian taps into pre-normalized hardware linear-filter samples:
+ * `weight * lerp(tex[2k-1], tex[2k], offset - (2k-1)) == w[2k-1]*tex[2k-1] + w[2k]*tex[2k]`.
+ * Mathematically identical to the discrete kernel at every interior and clamped-edge texel.
+ */
+export function gaussianLinearKernel(sigma: number, taps: number): LinearKernel {
+  const weights = gaussianWeights(sigma);
+  const clamped = Math.min(MAX_TAPS, Math.max(0, taps));
+  let total = 1;
+  for (let tap = 1; tap <= clamped; tap += 1) total += 2 * (weights[tap - 1] ?? 0);
+  const invTotal = 1 / total;
+  const kernel = new Float32Array(MAX_PAIRS * 2);
+  let pairs = 0;
+  for (let tap = 1; tap <= clamped; tap += 2) {
+    const w1 = (weights[tap - 1] ?? 0) * invTotal;
+    if (tap + 1 <= clamped) {
+      const w2 = (weights[tap] ?? 0) * invTotal;
+      const combined = w1 + w2;
+      kernel[pairs * 2] = combined > 0 ? (tap * w1 + (tap + 1) * w2) / combined : tap;
+      kernel[pairs * 2 + 1] = combined;
+    } else {
+      kernel[pairs * 2] = tap;
+      kernel[pairs * 2 + 1] = w1;
+    }
+    pairs += 1;
+  }
+  return { center: invTotal, pairs, kernel };
 }
 
 /**

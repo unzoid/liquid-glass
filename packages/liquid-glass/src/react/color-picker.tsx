@@ -101,28 +101,34 @@ function wheelImage(pixels: number): Promise<string> {
     const data = context.createImageData(pixels, pixels);
     const radius = pixels / 2;
     let seed = 1;
-    const noise = () => {
-      seed = (seed * 16807) % 2147483647;
-      return seed / 2147483647 - 0.5;
-    };
-    for (let y = 0; y < pixels; y += 1)
+    const out = data.data;
+    const radToDeg = 180 / Math.PI;
+    for (let y = 0; y < pixels; y += 1) {
+      const dy = y + 0.5 - radius;
+      const row = y * pixels;
       for (let x = 0; x < pixels; x += 1) {
         const dx = x + 0.5 - radius;
-        const dy = y + 0.5 - radius;
         const distance = Math.hypot(dx, dy);
         const coverage = clamp01(radius - distance + 0.5);
         if (!coverage) continue;
-        const [r, g, b] = wheelRgb(
-          wrap((Math.atan2(dy, dx) * 180) / Math.PI),
-          Math.min(1, distance / radius),
-          1,
-        );
-        const i = (y * pixels + x) * 4;
-        data.data[i] = r * 255 + noise();
-        data.data[i + 1] = g * 255 + noise();
-        data.data[i + 2] = b * 255 + noise();
-        data.data[i + 3] = coverage * 255;
+        const h60 = wrap(Math.atan2(dy, dx) * radToDeg) / 60;
+        const sat = distance < radius ? distance / radius : 1;
+        const k5 = (5 + h60) % 6;
+        const k3 = (3 + h60) % 6;
+        const k1 = (1 + h60) % 6;
+        const r = 1 - sat * ease(Math.max(0, Math.min(k5, 4 - k5, 1)));
+        const g = 1 - sat * ease(Math.max(0, Math.min(k3, 4 - k3, 1)));
+        const b = 1 - sat * ease(Math.max(0, Math.min(k1, 4 - k1, 1)));
+        const i = (row + x) * 4;
+        seed = (seed * 16807) % 2147483647;
+        out[i] = r * 255 + (seed / 2147483647 - 0.5);
+        seed = (seed * 16807) % 2147483647;
+        out[i + 1] = g * 255 + (seed / 2147483647 - 0.5);
+        seed = (seed * 16807) % 2147483647;
+        out[i + 2] = b * 255 + (seed / 2147483647 - 0.5);
+        out[i + 3] = coverage * 255;
       }
+    }
     context.putImageData(data, 0, 0);
     canvas.toBlob((blob) =>
       blob ? resolve(URL.createObjectURL(blob)) : reject(new Error("Wheel encoding failed.")),
@@ -243,6 +249,12 @@ export function GlassColorPicker({
   const lift = useRef(createSpring());
   const pull = useRef(createSpring());
   const pointer = useRef<number | null>(null);
+  const pointerBox = useRef<{ left: number; top: number; width: number } | null>(null);
+  const applied = useRef<{
+    transform: string | undefined;
+    knobOpacity: string;
+    pointOpacity: string;
+  }>({ transform: undefined, knobOpacity: "", pointOpacity: "" });
   const target = pressed === null ? 0 : pressed === "touch" ? TOUCH_GROWTH : 1;
   const knob = useRef<HTMLSpanElement | null>(null);
   const point = useRef<HTMLSpanElement | null>(null);
@@ -273,28 +285,43 @@ export function GlassColorPicker({
               forecastSprings([state], () => Math.min(1, Math.max(0, state.value))),
             )
           : undefined;
-      const knobStyle = (lifted: number) => ({
-        transform,
-        opacity: String(1 - Math.min(1, lifted * 3)),
-      });
-      const pointStyle = (lifted: number) => ({
-        transform,
-        opacity: String(Math.min(1, Math.max(0, lifted * 2 - 1))),
-      });
-      if (knob.current)
+      const knobOpacity = String(1 - Math.min(1, shown * 3));
+      const pointOpacity = String(Math.min(1, Math.max(0, shown * 2 - 1)));
+      if (
+        knob.current &&
+        (ahead ||
+          transform !== applied.current.transform ||
+          knobOpacity !== applied.current.knobOpacity)
+      ) {
+        applied.current.knobOpacity = knobOpacity;
         glideStyle(
           scene,
           knob.current,
-          knobStyle(shown),
-          ahead?.plan((f) => knobStyle(f.value)),
+          { transform, opacity: knobOpacity },
+          ahead?.plan((f) => ({
+            transform,
+            opacity: String(1 - Math.min(1, f.value * 3)),
+          })),
         );
-      if (point.current)
+      }
+      if (
+        point.current &&
+        (ahead ||
+          transform !== applied.current.transform ||
+          pointOpacity !== applied.current.pointOpacity)
+      ) {
+        applied.current.pointOpacity = pointOpacity;
         glideStyle(
           scene,
           point.current,
-          pointStyle(shown),
-          ahead?.plan((f) => pointStyle(f.value)),
+          { transform, opacity: pointOpacity },
+          ahead?.plan((f) => ({
+            transform,
+            opacity: String(Math.min(1, Math.max(0, f.value * 2 - 1))),
+          })),
         );
+      }
+      applied.current.transform = transform;
       if (p < 0.004 || !engine) return { shapes: [], moving };
       const d = KNOB + (LENS - KNOB) * p;
       // The sampled color remains at the rim. Only the glass yields past it.
@@ -328,6 +355,7 @@ export function GlassColorPicker({
   useIsomorphicLayoutEffect(() => {
     if (!disabled) return;
     pointer.current = null;
+    pointerBox.current = null;
     setPressed(null);
   }, [disabled]);
 
@@ -337,7 +365,9 @@ export function GlassColorPicker({
   }, [wake, target, hsv.h, hsv.s]);
 
   const change = (next: Hsv) => {
-    const before = hsvToHex(latest.current);
+    const prev = latest.current;
+    if (next.h === prev.h && next.s === prev.s && next.v === prev.v) return;
+    const before = hsvToHex(prev);
     latest.current = next;
     setHsv(next);
     const hex = hsvToHex(next);
@@ -346,20 +376,27 @@ export function GlassColorPicker({
   const commit = () => onValueCommit?.(hsvToHex(latest.current));
   const pick = ({ x, y }: { x: number; y: number }) => {
     if (disabled || size <= 0) return;
-    const dx = x - size / 2;
-    const dy = y - size / 2;
-    const beyond = Math.max(0, Math.hypot(dx, dy) - size / 2);
+    const half = size / 2;
+    const dx = x - half;
+    const dy = y - half;
+    const dist = Math.hypot(dx, dy);
+    const beyond = Math.max(0, dist - half);
     springTo(pull.current, rubberBand(beyond, PULL_LIMIT), RISE);
     wake();
     change({
       h: wrap((Math.atan2(dy, dx) * 180) / Math.PI),
-      s: clamp01(Math.hypot(dx, dy) / (size / 2)),
+      s: clamp01(dist / half),
       v: 1,
     });
   };
-  const pickPointer = (event: PointerEvent<HTMLElement>) => {
-    const box = event.currentTarget.getBoundingClientRect();
-    if (!box.width) return;
+  const pickPointer = (event: PointerEvent<HTMLElement>, refresh = false) => {
+    let box = refresh ? null : pointerBox.current;
+    if (!box) {
+      const rect = event.currentTarget.getBoundingClientRect();
+      if (!rect.width) return;
+      box = { left: rect.left, top: rect.top, width: rect.width };
+      pointerBox.current = box;
+    }
     pick({
       x: ((event.clientX - box.left) * size) / box.width,
       y: ((event.clientY - box.top) * size) / box.width,
@@ -387,6 +424,7 @@ export function GlassColorPicker({
   const release = (event: PointerEvent<HTMLElement>) => {
     if (pointer.current !== event.pointerId) return;
     pointer.current = null;
+    pointerBox.current = null;
     if (event.currentTarget.hasPointerCapture(event.pointerId))
       event.currentTarget.releasePointerCapture(event.pointerId);
     setPressed(null);
@@ -455,7 +493,7 @@ export function GlassColorPicker({
           event.currentTarget.focus({ preventScroll: true, focusVisible: false });
           capturePointer(event.currentTarget, event.pointerId);
           setPressed(event.pointerType === "touch" ? "touch" : "pointer");
-          pickPointer(event);
+          pickPointer(event, true);
         }}
         onPointerMove={(event) => {
           if (!disabled && pointer.current === event.pointerId) pickPointer(event);

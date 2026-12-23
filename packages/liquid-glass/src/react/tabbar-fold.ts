@@ -6,10 +6,11 @@ import { panelSampleHz, playTracks, springSamples } from "../scene/ios/panel";
 import type { Radii, Rect, Shape } from "../protocol";
 import {
   prefersReducedMotion,
-  rectIn,
+  rectInBasis,
   useGlassEngine,
   useGlassScene,
   useIsomorphicLayoutEffect,
+  type ContainerBasis,
 } from "./hooks";
 
 /**
@@ -52,7 +53,11 @@ export function foldShapes(
   const slot = slots[anchor];
   if (!slot || progress === 0) return [...shapes];
   // The compact pill keeps the end padding of the expanded bar's outer tabs.
-  const inset = Math.min(...slots.map((s) => s.x));
+  let inset = Infinity;
+  for (let i = 0; i < slots.length; i += 1) {
+    const x = slots[i]!.x;
+    if (x < inset) inset = x;
+  }
   const body = lerp(0, compact.x, progress);
   const shrink = lerp(0, bar.width - compact.width, progress);
   const centre = compact.x + compact.width / 2;
@@ -83,7 +88,15 @@ export function foldShapes(
 /** Read both layouts, measuring the canvas while its host still fits its last frame. */
 function measureFold(bar: HTMLElement, width: string, fromCompact: boolean) {
   const from = bar.getBoundingClientRect();
-  const scale = from.width / (bar.offsetWidth || 1) || 1;
+  const offsetWidth = bar.offsetWidth;
+  const offsetHeight = bar.offsetHeight;
+  const scale = from.width / (offsetWidth || 1) || 1;
+  const basis: ContainerBasis = {
+    left: from.left,
+    top: from.top,
+    sx: offsetWidth / (from.width || 1),
+    sy: offsetHeight / (from.height || 1),
+  };
   const canvas = bar.querySelector<HTMLCanvasElement>("[data-lg-canvas]");
   // On expansion the canvas still has its compact offset until the scene moves it.
   const expanded = fromCompact ? undefined : canvas?.getBoundingClientRect();
@@ -96,6 +109,7 @@ function measureFold(bar: HTMLElement, width: string, fromCompact: boolean) {
     compact: { x: (to.left - from.left) / scale, width: to.width / scale },
     left: from.left / scale,
     scale,
+    basis,
     canvas: {
       x: (box?.left ?? from.left) / scale,
       width: (box?.width ?? 0) / scale,
@@ -238,7 +252,7 @@ export function useTabBarFold(
       return;
     }
     setRest(null);
-    const { compact, left, scale, canvas } = measureFold(bar, compactWidth, rest === true);
+    const { compact, left, scale, basis, canvas } = measureFold(bar, compactWidth, rest === true);
     const dpr = window.devicePixelRatio || 1;
     const tabs = [...bar.querySelectorAll<HTMLElement>("[data-lg-tab]")];
     const anchor = Math.max(
@@ -246,7 +260,7 @@ export function useTabBarFold(
       tabs.findIndex((tab) => tab.dataset.value === activeValue),
     );
     const list = (pieces.current = tabs.map((tab, i) => {
-      const rect = rectIn(tab, bar);
+      const rect = rectInBasis(tab, basis);
       const icon = tab.querySelector<HTMLElement>("[data-lg-tab-icon]");
       const base = left - (icon?.offsetWidth ?? 0) / 2;
       const { start, travel } = iconOffsets(
@@ -329,6 +343,10 @@ export function useTabBarFold(
         moved = true;
       }
       if (moved) placeTabs(frames[0]!.progress);
+      if (done && frames.length <= 1) {
+        follower = 0;
+        return;
+      }
       follower = requestAnimationFrame(follow);
     });
     return () => cancelAnimationFrame(follower);

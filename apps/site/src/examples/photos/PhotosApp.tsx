@@ -104,8 +104,9 @@ export default function PhotosApp({ appearance }: ExampleAppProps) {
   const [album, setAlbum] = useState<Album | null>(null);
   const [viewing, setViewing] = useState<{ items: readonly Item[]; key: number } | null>(null);
   const [openKey, setOpenKey] = useState<number | null>(null);
-  const [subtitle, setSubtitle] = useState("");
   const [notice, setNotice] = useState(false);
+  const [visitedCollections, setVisitedCollections] = useState(false);
+  const [collectionsShown, setCollectionsShown] = useState(false);
   useEffect(() => {
     if (!notice) return;
     const id = window.setTimeout(() => setNotice(false), 2600);
@@ -114,6 +115,21 @@ export default function PhotosApp({ appearance }: ExampleAppProps) {
 
   const scroller = useRef<HTMLDivElement>(null);
   const root = useRef<HTMLDivElement>(null);
+  const subtitleEl = useRef<HTMLParagraphElement>(null);
+  const lastSubtitle = useRef("");
+  const lastIndices = useRef<{ first: number; last: number; folded: boolean | null }>({
+    first: -1,
+    last: -1,
+    folded: null,
+  });
+  const metrics = useRef({
+    scrollHeight: 0,
+    clientHeight: 0,
+    gridTop: 0,
+    rowHeight: 0,
+    hasGrid: false,
+  });
+  const scrollRaf = useRef(0);
   const selecting = selected !== null;
 
   const items = useMemo(() => {
@@ -126,34 +142,109 @@ export default function PhotosApp({ appearance }: ExampleAppProps) {
   }, [deleted, filter, favorites, sort]);
   const periods = useMemo(() => (scope === "all" ? [] : periodsOf(items, scope)), [items, scope]);
 
-  /** What the scroll position means: is the bar folded, and which days are on screen. */
-  const read = useCallback(() => {
+  const setSubtitleText = useCallback((text: string) => {
+    if (lastSubtitle.current === text) return;
+    lastSubtitle.current = text;
+    if (subtitleEl.current) subtitleEl.current.textContent = text;
+  }, []);
+
+  const measureGrid = useCallback(() => {
     const page = scroller.current;
     if (!page) return;
-    const rest = page.scrollHeight - page.clientHeight - page.scrollTop;
-    const scrolls = page.scrollHeight - page.clientHeight > FOLD_AT;
-    const next = scope !== "all" || (scrolls && rest > FOLD_AT);
-    setFolded(next);
     const grid = page.querySelector<HTMLElement>(".ph-grid");
-    if (!next || !grid || !items.length) {
-      setSubtitle(
-        `${items.length.toLocaleString("en-US")} ${items.length === 1 ? "Item" : "Items"}`,
+    const rows = items.length ? Math.ceil(items.length / columns) : 1;
+    metrics.current = {
+      scrollHeight: page.scrollHeight,
+      clientHeight: page.clientHeight,
+      gridTop: grid ? grid.offsetTop : 0,
+      rowHeight: grid && rows ? grid.offsetHeight / rows : 0,
+      hasGrid: grid !== null,
+    };
+    lastIndices.current = { first: -1, last: -1, folded: null };
+  }, [columns, items.length]);
+
+  /** What the scroll position means: is the bar folded, and which days are on screen. */
+  const read = useCallback(
+    (measure = false) => {
+      const page = scroller.current;
+      if (!page) return;
+      if (measure || !metrics.current.clientHeight) measureGrid();
+      const { scrollHeight, clientHeight, gridTop, rowHeight, hasGrid } = metrics.current;
+      const top = page.scrollTop;
+      const rest = scrollHeight - clientHeight - top;
+      const scrolls = scrollHeight - clientHeight > FOLD_AT;
+      const next = scope !== "all" || (scrolls && rest > FOLD_AT);
+      if (lastIndices.current.folded !== next) {
+        lastIndices.current.folded = next;
+        setFolded(next);
+      }
+      if (!next || !hasGrid || !items.length || !rowHeight) {
+        lastIndices.current.first = -1;
+        lastIndices.current.last = -1;
+        setSubtitleText(
+          `${items.length.toLocaleString("en-US")} ${items.length === 1 ? "Item" : "Items"}`,
+        );
+        return;
+      }
+      const lead = (columns - (items.length % columns)) % columns;
+      const maxIndex = items.length - 1;
+      const firstIndex = Math.max(
+        0,
+        Math.min(maxIndex, Math.floor((top + 128 - gridTop) / rowHeight) * columns - lead),
       );
+      const lastIndex = Math.max(
+        0,
+        Math.min(
+          maxIndex,
+          Math.floor((top + clientHeight - 60 - gridTop) / rowHeight) * columns - lead,
+        ),
+      );
+      if (
+        lastIndices.current.first === firstIndex &&
+        lastIndices.current.last === lastIndex
+      )
+        return;
+      lastIndices.current.first = firstIndex;
+      lastIndices.current.last = lastIndex;
+      setSubtitleText(rangeOf(items[firstIndex]!.date, items[lastIndex]!.date));
+    },
+    [columns, items, measureGrid, scope, setSubtitleText],
+  );
+
+  const onPageScroll = useCallback(() => {
+    if (scrollRaf.current) return;
+    scrollRaf.current = requestAnimationFrame(() => {
+      scrollRaf.current = 0;
+      read(false);
+    });
+  }, [read]);
+
+  useEffect(
+    () => () => {
+      if (scrollRaf.current) cancelAnimationFrame(scrollRaf.current);
+    },
+    [],
+  );
+
+  // Fade Collections in smoothly on its first visit, then keep it mounted to preserve scroll.
+  useEffect(() => {
+    if (tab !== "collections") {
+      setCollectionsShown(false);
       return;
     }
-    const row = grid.offsetHeight / Math.ceil(items.length / columns);
-    const lead = (columns - (items.length % columns)) % columns;
-    const at = (y: number) =>
-      items[
-        Math.max(
-          0,
-          Math.min(items.length - 1, Math.floor((y - grid.offsetTop) / row) * columns - lead),
-        )
-      ]!;
-    const first = at(page.scrollTop + 128);
-    const last = at(page.scrollTop + page.clientHeight - 60);
-    setSubtitle(rangeOf(first.date, last.date));
-  }, [columns, items, scope]);
+    if (!visitedCollections) {
+      setVisitedCollections(true);
+      let second = 0;
+      const first = requestAnimationFrame(() => {
+        second = requestAnimationFrame(() => setCollectionsShown(true));
+      });
+      return () => {
+        cancelAnimationFrame(first);
+        cancelAnimationFrame(second);
+      };
+    }
+    setCollectionsShown(true);
+  }, [tab, visitedCollections]);
 
   /** The photo the next view opens on, and whether it belongs at the bottom or in the middle. */
   const target = useRef<{ key: number; end: boolean } | null>(null);
@@ -170,7 +261,7 @@ export default function PhotosApp({ appearance }: ExampleAppProps) {
     if (!to) {
       kept.current = null;
       page.scrollTop = page.scrollHeight;
-      read();
+      read(true);
       return;
     }
     const at = items.findIndex((item) => item.key === to.key);
@@ -191,25 +282,30 @@ export default function PhotosApp({ appearance }: ExampleAppProps) {
     const last = page.scrollHeight - page.clientHeight - FOLD_AT - 12;
     if (scope === "all") page.scrollTop = Math.min(page.scrollTop, Math.max(0, last));
     else if (saved) saved.periods = page.scrollTop;
-    read();
+    read(true);
     // Only a new set of photos starts at the end again; `read` changes with the columns too.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [filter, scope, sort]);
 
-  // Going full screen changes the screen's height: the newest photos stay at the bottom.
-  const atEnd = !folded;
+  // Going full screen changes the screen's height: keep metrics fresh and pin newest photos at end.
+  const atEndRef = useRef(!folded);
+  atEndRef.current = !folded;
   useLayoutEffect(() => {
     const page = scroller.current;
-    if (!page || !atEnd) return;
+    if (!page) return;
     let height = page.clientHeight;
+    let width = page.clientWidth;
     const observer = new ResizeObserver(() => {
-      if (page.clientHeight === height) return;
+      if (page.clientHeight === height && page.clientWidth === width) return;
+      const heightChanged = page.clientHeight !== height;
       height = page.clientHeight;
-      page.scrollTop = page.scrollHeight;
+      width = page.clientWidth;
+      if (heightChanged && atEndRef.current) page.scrollTop = page.scrollHeight;
+      read(true);
     });
     observer.observe(page);
     return () => observer.disconnect();
-  }, [atEnd]);
+  }, [read]);
 
   const showBy = (next: Scope) => {
     const page = scroller.current;
@@ -233,7 +329,7 @@ export default function PhotosApp({ appearance }: ExampleAppProps) {
     }
     setScope(next);
   };
-  useLayoutEffect(read, [read]);
+  useLayoutEffect(() => read(true), [read]);
 
   const zoom = useCallback(
     (step: 1 | -1) => {
@@ -384,6 +480,7 @@ export default function PhotosApp({ appearance }: ExampleAppProps) {
   const albumLayer = usePresence(album !== null, 420);
   // The search button is the field, grown: it comes back once the field has shrunk into it.
   const searchLayer = usePresence(searching, SEARCH_MS);
+  const selectionLayer = usePresence(selecting, 240);
   const lastAlbum = useRef(album);
   if (album) lastAlbum.current = album;
 
@@ -406,7 +503,7 @@ export default function PhotosApp({ appearance }: ExampleAppProps) {
           className="ph-page"
           data-shown={library ? "" : undefined}
           inert={!library || covered}
-          onScroll={read}
+          onScroll={onPageScroll}
         >
           {scope === "all" ? (
             <div
@@ -451,12 +548,14 @@ export default function PhotosApp({ appearance }: ExampleAppProps) {
           )}
         </div>
 
-        <Collections
-          shown={!library}
-          inert={library || covered}
-          onOpen={setAlbum}
-          avatar={thumbOf(40)}
-        />
+        {(visitedCollections || !library) && (
+          <Collections
+            shown={!library && collectionsShown}
+            inert={library || covered}
+            onOpen={setAlbum}
+            avatar={thumbOf(40)}
+          />
+        )}
 
         <ProgressiveBlur
           className={library ? "ph-edge" : "ph-edge ph-edge-short"}
@@ -472,7 +571,7 @@ export default function PhotosApp({ appearance }: ExampleAppProps) {
         >
           <div className="ph-title">
             <h2>Library</h2>
-            <p>{subtitle}</p>
+            <p ref={subtitleEl}>{lastSubtitle.current}</p>
           </div>
           <GlassGroup
             className="ph-actions"
@@ -658,29 +757,35 @@ export default function PhotosApp({ appearance }: ExampleAppProps) {
             </GlassButton>
           </div>
 
-          <div className="ph-selection" data-shown={selecting ? "" : undefined} inert={!selecting}>
-            <GlassButton
-              className="ph-round"
-              radius="capsule"
-              aria-label="Share"
-              disabled={!count}
-              onClick={share}
+          {selectionLayer.mounted && (
+            <div
+              className="ph-selection"
+              data-shown={selectionLayer.shown ? "" : undefined}
+              inert={!selecting}
             >
-              <ShareGlyph size={25} />
-            </GlassButton>
-            <GlassSurface className="ph-count" radius="capsule" aria-live="polite">
-              {count ? `${count} ${count === 1 ? "Item" : "Items"} Selected` : "Select Items"}
-            </GlassSurface>
-            <GlassButton
-              className="ph-round"
-              radius="capsule"
-              aria-label="Delete"
-              disabled={!count}
-              onClick={() => setDoomed(selected)}
-            >
-              <TrashGlyph size={25} />
-            </GlassButton>
-          </div>
+              <GlassButton
+                className="ph-round"
+                radius="capsule"
+                aria-label="Share"
+                disabled={!count}
+                onClick={share}
+              >
+                <ShareGlyph size={25} />
+              </GlassButton>
+              <GlassSurface className="ph-count" radius="capsule" aria-live="polite">
+                {count ? `${count} ${count === 1 ? "Item" : "Items"} Selected` : "Select Items"}
+              </GlassSurface>
+              <GlassButton
+                className="ph-round"
+                radius="capsule"
+                aria-label="Delete"
+                disabled={!count}
+                onClick={() => setDoomed(selected)}
+              >
+                <TrashGlyph size={25} />
+              </GlassButton>
+            </div>
+          )}
         </div>
       </div>
 

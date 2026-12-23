@@ -24,9 +24,9 @@ import type { Capture, CaptureHost } from "../capture";
 import { parseColor, resolveColor } from "../core/color";
 import {
   adaptMaterial,
-  combineLevels,
   hear,
   settle,
+  type AdaptInput,
   type AdaptState,
   initialAdapt,
   isSmall,
@@ -50,11 +50,10 @@ import type { GlidePlan, GlideStyle } from "./ios/glide";
 import { createDisplayRate } from "./ios/rate";
 import { createRoomWatch, restingRoom, room } from "./ios/room";
 import type { RoomWatch } from "./ios/room";
-import { createPacer, loop } from "./pacer";
+import { createPacer } from "./pacer";
 import { rankSurfaces, transformOnlyChange } from "./stacking";
 import { freshClass, injectStyles, internalScroll } from "./styles";
 import {
-  canvasGeometry,
   clipsContent,
   computedRadii,
   createSurfaceCanvas,
@@ -300,6 +299,9 @@ interface SurfaceRecord {
    */
   sentMaterial: Material | null;
   sentShapes: readonly Shape[] | null;
+  /** Immutable frame snapshots reused while unchanged (never mutated in place). */
+  steadyUpdate: SurfaceUpdate | null;
+  steadyPlace: SurfacePlace | null;
   /** The shadow has lifted towards a floating one at least once; its room is kept. */
   lifted?: boolean;
   /** Adapting to the backdrop: readings, the resolved tone and the flip in progress. */
@@ -446,6 +448,48 @@ const sameTint = (a: Rgba | null, b: Rgba | null): boolean =>
   a === b ||
   (a !== null && b !== null && a[0] === b[0] && a[1] === b[1] && a[2] === b[2] && a[3] === b[3]);
 
+const sameMaterial = (a: Material, b: Material): boolean => {
+  if (a === b) return true;
+  if (
+    a.kind !== b.kind ||
+    a.appearance !== b.appearance ||
+    a.frost !== b.frost ||
+    a.bezel !== b.bezel ||
+    a.pull !== b.pull ||
+    a.falloff !== b.falloff ||
+    a.dispersion !== b.dispersion ||
+    a.sharp !== b.sharp ||
+    a.rimSharp !== b.rimSharp ||
+    a.lift !== b.lift ||
+    a.gain !== b.gain ||
+    a.curve !== b.curve ||
+    a.saturation !== b.saturation ||
+    a.shine !== b.shine ||
+    a.sheen !== b.sheen ||
+    a.hairline !== b.hairline ||
+    a.hairlineCap !== b.hairlineCap ||
+    a.dim !== b.dim ||
+    a.lightAngle !== b.lightAngle ||
+    !sameTint(a.tint, b.tint)
+  )
+    return false;
+  const sa = a.shadow;
+  const sb = b.shadow;
+  return (
+    sa === sb ||
+    (sa !== null &&
+      sb !== null &&
+      sa.x === sb.x &&
+      sa.y === sb.y &&
+      sa.blur === sb.blur &&
+      sa.spread === sb.spread &&
+      sa.color[0] === sb.color[0] &&
+      sa.color[1] === sb.color[1] &&
+      sa.color[2] === sb.color[2] &&
+      sa.color[3] === sb.color[3])
+  );
+};
+
 const sameMirror = (
   a: ReturnType<typeof siblingStyles> | null,
   b: ReturnType<typeof siblingStyles> | null,
@@ -459,18 +503,6 @@ const sameMirror = (
     a.transformOrigin === b.transformOrigin &&
     a.opacity === b.opacity &&
     a.visibility === b.visibility);
-
-const sameBox = (a: Box | null, b: Box | null): boolean =>
-  a === b ||
-  (a !== null &&
-    b !== null &&
-    a.left === b.left &&
-    a.top === b.top &&
-    a.width === b.width &&
-    a.height === b.height);
-
-const sameBoxes = (a: SurfaceBox | null, b: SurfaceBox): boolean =>
-  a !== null && sameBox(a, b) && sameBox(a.cast, b.cast);
 
 const movedBox = <B extends Box | null>(box: B, dx: number, dy: number): B =>
   box && { ...box, left: box.left + dx, top: box.top + dy };
@@ -499,16 +531,21 @@ const addBleed = (a: Bleed, b: Bleed): Bleed => [
   a[3] + b[3],
 ];
 
-const capBleed = (bleed: Bleed, x: number, y: number): Bleed => [
-  Math.min(bleed[0], y),
-  Math.min(bleed[1], x),
-  Math.min(bleed[2], y),
-  Math.min(bleed[3], x),
-];
-
 /** The room a canvas keeps, if it is enough. Offsets are whole px, so it can be a pixel off. */
-const enough = (room: Bleed | null, bleed: Bleed): Bleed | null =>
-  room?.every((side, i) => side >= bleed[i]! - 1) ? room : null;
+const enough4 = (
+  roomBleed: Bleed | null,
+  top: number,
+  right: number,
+  bottom: number,
+  left: number,
+): Bleed | null =>
+  roomBleed !== null &&
+  roomBleed[0] >= top - 1 &&
+  roomBleed[1] >= right - 1 &&
+  roomBleed[2] >= bottom - 1 &&
+  roomBleed[3] >= left - 1
+    ? roomBleed
+    : null;
 
 /** The canvas keeps its place on the page while its surface changes by `sides`. */
 const keepRoom = (record: SurfaceRecord, sides: Bleed): void => {
@@ -559,6 +596,21 @@ const ADAPT_GROUP_GAP = 24;
 /** Keep drawing this long after the page last scrolled, so a fling's last frames aren't missed. */
 const coastMs = 120;
 
+const BLACK_BACKDROP: Rgba = [0, 0, 0, 1];
+const WHITE_BACKDROP: Rgba = [1, 1, 1, 1];
+const DEEPEST_LEVELS = { luma: 0, contrast: 1, bright: 0, detail: 1 } as const;
+const NO_SHADOW: Pick<Material, "shadow"> = { shadow: null };
+const LAYOUT_PHASES = [true, false] as const;
+
+const sameRadiusSpec = (a: RadiusSpec | null, b: RadiusSpec | null): boolean =>
+  a === b ||
+  (Array.isArray(a) &&
+    Array.isArray(b) &&
+    a[0] === b[0] &&
+    a[1] === b[1] &&
+    a[2] === b[2] &&
+    a[3] === b[3]);
+
 const transparent = (color: Rgba | null) => !color || color[3] === 0;
 const DYNAMIC_COLOR = /var\(|currentcolor|light-dark\(|color-mix\(/i;
 
@@ -573,14 +625,17 @@ interface MediaQueryLike {
  * the inner clip that follows the open motion's shape. The CSS fallback body would instead paint
  * (and backdrop-blur) the whole final rect on the frames before glass, at the busiest moment.
  */
-const OWN_PREVIEW = "[data-lg-menu-popup],[data-lg-popover],[data-lg-dialog-popup]";
+const hasOwnPreview = (element: Element): boolean =>
+  element.hasAttribute("data-lg-menu-popup") ||
+  element.hasAttribute("data-lg-popover") ||
+  element.hasAttribute("data-lg-dialog-popup");
 
 /** Frames from one new control of an opening panel to the next, on iOS. */
 const ENTER_EVERY = 3;
 
 /** Whether a surface shows the CSS fallback body while waiting for its first glass frame. */
 export const previewsFallback = (element: Element, body: boolean): boolean =>
-  body && !element.matches(OWN_PREVIEW);
+  body && !hasOwnPreview(element);
 
 const FALLBACK_MEDIA: MediaQueryLike = { matches: false };
 
@@ -669,16 +724,24 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
     cache.frame = tintFrame;
     return cache;
   };
+  /** Scratch AdaptInput reused across synchronous calls (never stored by core/adapt). */
+  const adaptInputScratch: Mutable<AdaptInput> = {
+    kind: "regular",
+    appearance: "light",
+    flips: false,
+    tintTone: null,
+  };
   /**
    * How a surface adapts: its material kind, the appearance it would have, whether it flips and
    * the tone its tint calls for.
    */
-  const adaptInputOf = (record: SurfaceRecord) => ({
-    kind: record.options.material ?? material,
-    appearance: lookOf(record),
-    flips: flipsOf(record),
-    tintTone: resolvedTintOf(record).tone,
-  });
+  const adaptInputOf = (record: SurfaceRecord): AdaptInput => {
+    adaptInputScratch.kind = record.options.material ?? material;
+    adaptInputScratch.appearance = lookOf(record);
+    adaptInputScratch.flips = flipsOf(record);
+    adaptInputScratch.tintTone = resolvedTintOf(record).tone;
+    return adaptInputScratch;
+  };
 
   /** The backdrop the current capture was started with. */
   let capturedBackdrop: Rgba | null = null;
@@ -691,7 +754,11 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
     if (error || destroyed || !capture || !createCapture) return;
     const next = backdrop();
     const same =
-      capturedBackdrop && next.every((value, index) => value === capturedBackdrop?.[index]);
+      capturedBackdrop !== null &&
+      next[0] === capturedBackdrop[0] &&
+      next[1] === capturedBackdrop[1] &&
+      next[2] === capturedBackdrop[2] &&
+      next[3] === capturedBackdrop[3];
     if (same && !force) return;
     capturedBackdrop = next;
     capture.destroy();
@@ -709,13 +776,15 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
     text: string;
     color: Rgba | null;
   }[] = [];
+  let rootComputedStyle: CSSStyleDeclaration | null = null;
   /** `backdropOption` as parsed, while it has nothing in it that changes with the page. */
   let staticBackdrop: { readonly option: string; readonly color: Rgba | null } | null = null;
   const backdrop = (): Rgba => {
     let given: Rgba | null = null;
     if (backdropOption && staticBackdrop?.option === backdropOption) given = staticBackdrop.color;
     else if (backdropOption) {
-      given = resolveColor(backdropOption, root);
+      rootComputedStyle ??= getComputedStyle(root);
+      given = resolveColor(backdropOption, root, rootComputedStyle);
       if (!DYNAMIC_COLOR.test(backdropOption))
         staticBackdrop = { option: backdropOption, color: given };
     }
@@ -725,7 +794,9 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
       let entry = backdropChain[index];
       if (entry?.node !== node) {
         backdropChain.length = index;
-        entry = { node, style: getComputedStyle(node), text: "", color: null };
+        const style =
+          node === root ? (rootComputedStyle ??= getComputedStyle(node)) : getComputedStyle(node);
+        entry = { node, style, text: "", color: null };
         backdropChain.push(entry);
       }
       const text = entry.style.backgroundColor;
@@ -736,7 +807,7 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
       const color = entry.color;
       if (color && !transparent(color)) return color;
     }
-    return appearance() === "dark" ? [0, 0, 0, 1] : [1, 1, 1, 1];
+    return appearance() === "dark" ? BLACK_BACKDROP : WHITE_BACKDROP;
   };
 
   const surfaces = new Map<HTMLElement, SurfaceRecord>();
@@ -745,6 +816,9 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
   /** Scratch for `groupAdaptiveSurfaces`, kept between frames. */
   const adaptCandidates: SurfaceRecord[] = [];
   const adaptGroupList: SurfaceRecord[][] = [];
+  const compareScreenX = (a: SurfaceRecord, b: SurfaceRecord) => a.screen.x - b.screen.x;
+  const compareGroupMember = (a: SurfaceRecord, b: SurfaceRecord) =>
+    b.screen.width * b.screen.height - a.screen.width * a.screen.height || a.id - b.id;
 
   /**
    * Group adaptive glass that sits close to glass of the same material and appearance. Glass on
@@ -766,26 +840,33 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
     }
     // Swept left to right: once a surface starts further right than the gap past another's
     // right edge, it and every one after it are too far from that one.
-    candidates.sort((a, b) => a.screen.x - b.screen.x);
+    candidates.sort(compareScreenX);
     const groupOf = adaptGroups;
     const groups = adaptGroupList;
-    const near = (a: Rect, b: Rect) =>
-      Math.max(a.x - (b.x + b.width), b.x - (a.x + a.width)) <= ADAPT_GROUP_GAP &&
-      Math.max(a.y - (b.y + b.height), b.y - (a.y + a.height)) <= ADAPT_GROUP_GAP;
-    const sameLook = (a: SurfaceRecord, b: SurfaceRecord) =>
-      (a.options.material ?? material) === (b.options.material ?? material) &&
-      lookOf(a) === lookOf(b);
     for (let i = 0; i < candidates.length; i += 1) {
       const a = candidates[i]!;
+      const as = a.screen;
+      const aMat = a.options.material ?? material;
+      const aLook = lookOf(a);
+      const aRight = as.x + as.width;
+      const aBottom = as.y + as.height;
       for (let j = i + 1; j < candidates.length; j += 1) {
         const b = candidates[j]!;
-        if (b.screen.x - (a.screen.x + a.screen.width) > ADAPT_GROUP_GAP) break;
-        if (!sameLook(a, b) || !near(a.screen, b.screen)) continue;
+        const bs = b.screen;
+        if (bs.x - aRight > ADAPT_GROUP_GAP) break;
+        if (
+          (b.options.material ?? material) !== aMat ||
+          lookOf(b) !== aLook ||
+          Math.max(as.x - (bs.x + bs.width), bs.x - aRight) > ADAPT_GROUP_GAP ||
+          Math.max(as.y - (bs.y + bs.height), bs.y - aBottom) > ADAPT_GROUP_GAP
+        )
+          continue;
         const ga = groupOf.get(a);
         const gb = groupOf.get(b);
         if (ga && gb) {
           if (ga === gb) continue;
-          for (const member of gb) {
+          for (let m = 0; m < gb.length; m += 1) {
+            const member = gb[m]!;
             ga.push(member);
             groupOf.set(member, ga);
           }
@@ -804,8 +885,7 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
         }
       }
     }
-    const area = (record: SurfaceRecord) => record.screen.width * record.screen.height;
-    for (const group of groups) group.sort((a, b) => area(b) - area(a) || a.id - b.id);
+    for (let i = 0; i < groups.length; i += 1) groups[i]!.sort(compareGroupMember);
     groups.length = 0;
     candidates.length = 0;
   };
@@ -816,6 +896,15 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
   let sequence = 0;
   let destroyed = false;
   let error: string | null = null;
+  /** Number of surfaces with `measured === false`, so steady frames skip the pre-motion scan. */
+  let unmeasuredCount = 0;
+  /** Surfaces waiting for enter, label handoff, iOS turn visibility, or pending geometry. */
+  const pendingPresent = new Set<SurfaceRecord>();
+  /** Scratch sets for `onBackdrop`, cleared immediately after each message. */
+  const heardSet = new Set<SurfaceRecord>();
+  const settledSet = new Set<SurfaceRecord>();
+  /** Scratch return value for `pacer.wants`, destructured synchronously by the pacer. */
+  const wantsResult = { draw: false, awake: false };
 
   // What the next frame must do.
   let dirty = true;
@@ -840,6 +929,11 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
   /** The viewport as of the last frame, for the cheap off-screen test in `measure`. */
   let lastViewportWidth = window.innerWidth;
   let lastViewportHeight = window.innerHeight;
+  let lastViewport: { readonly width: number; readonly height: number; readonly dpr: number } = {
+    width: lastViewportWidth,
+    height: lastViewportHeight,
+    dpr: window.devicePixelRatio || 1,
+  };
   let touching = false;
   let lastScrollAt = -Infinity;
   let lastScrollPollAt = -Infinity;
@@ -936,6 +1030,7 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
       onLost: () => {
         cancelGeometryPoll();
         drawnFrame = 0;
+        pendingPresent.clear();
         for (const record of surfaces.values()) {
           record.enterFrom = 0;
           record.enterPolls = 0;
@@ -963,43 +1058,65 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
       telemetry.mark("liquid-glass:first-reading");
       tintFrame += 1;
       let changed = false;
-      const heard = new Set<SurfaceRecord>();
-      for (const reading of readings) {
+      heardSet.clear();
+      for (let i = 0; i < readings.length; i += 1) {
+        const reading = readings[i]!;
         const record = recordsById.get(reading.id);
         if (!record) continue;
         record.adapt = hear(record.adapt, adaptInputOf(record), readingLevels(reading));
-        heard.add(record);
+        heardSet.add(record);
       }
       // A group acts on what all of it hears, weighted by area. Readings wobble as content moves
       // under the glass; a change nobody could see would still redraw the whole surface and its
       // shadow every frame, so `settle` drops it.
-      const settled = new Set<SurfaceRecord>();
-      for (const record of heard) {
-        const members = adaptGroups.get(record) ?? [record];
-        const levels =
-          members.length === 1
-            ? record.adapt.heard
-            : combineLevels(
-                members.flatMap((member) =>
-                  member.adapt.heard
-                    ? [
-                        {
-                          levels: member.adapt.heard,
-                          weight: member.screen.width * member.screen.height,
-                        },
-                      ]
-                    : [],
-                ),
-              );
-        if (!levels) continue;
-        for (const member of members) {
-          if (settled.has(member)) continue;
-          settled.add(member);
+      settledSet.clear();
+      for (const record of heardSet) {
+        const members = adaptGroups.get(record);
+        if (!members || members.length <= 1) {
+          const levels = record.adapt.heard;
+          if (!levels || settledSet.has(record)) continue;
+          settledSet.add(record);
+          const next = settle(record.adapt, adaptInputOf(record), levels);
+          record.adapt = next.state;
+          if (next.changed) changed = true;
+          continue;
+        }
+        let total = 0;
+        let luma = 0;
+        let contrast = 0;
+        let bright = 0;
+        let detail = 0;
+        for (let i = 0; i < members.length; i += 1) {
+          const member = members[i]!;
+          const heardLevels = member.adapt.heard;
+          if (!heardLevels) continue;
+          const weight = member.screen.width * member.screen.height;
+          if (!(weight > 0)) continue;
+          total += weight;
+          luma += heardLevels.luma * weight;
+          contrast += heardLevels.contrast * weight;
+          bright += heardLevels.bright * weight;
+          detail += heardLevels.detail * weight;
+        }
+        if (total <= 0) continue;
+        const inv = 1 / total;
+        const levels = {
+          luma: luma * inv,
+          contrast: contrast * inv,
+          bright: bright * inv,
+          detail: detail * inv,
+        };
+        for (let i = 0; i < members.length; i += 1) {
+          const member = members[i]!;
+          if (settledSet.has(member)) continue;
+          settledSet.add(member);
           const next = settle(member.adapt, adaptInputOf(member), levels);
           member.adapt = next.state;
           if (next.changed) changed = true;
         }
       }
+      heardSet.clear();
+      settledSet.clear();
       if (changed) scene.requestFrame();
     });
     for (const record of surfaces.values()) client.attach(record.id, record.canvas);
@@ -1063,10 +1180,20 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
     },
     wants(now) {
       // Input and spring motion still drive real DOM controls without a renderer.
-      if (error) return { draw: dirty || moving, awake: touching };
+      if (error) {
+        wantsResult.draw = dirty || moving;
+        wantsResult.awake = touching;
+        return wantsResult;
+      }
       // The scroll offsets are read every tick on iOS (scroll events arrive late in a fling) and
       // while touching, and periodically while idle as a fallback. A frame that is coming
       // anyway and measures everything learns nothing from them here; `draw` notes the scroll itself.
+      if ((dirty || moving) && (measureAll || layoutMoving)) {
+        scrollUnchecked = true;
+        wantsResult.draw = true;
+        wantsResult.awake = true;
+        return wantsResult;
+      }
       const knownActive = activity.peek();
       if ((dirty || moving || knownActive) && (measureAll || layoutMoving || knownActive)) {
         scrollUnchecked = true;
@@ -1081,8 +1208,10 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
       } else {
         scrollUnchecked = true;
       }
-      const draw = dirty || moving || knownActive || activity.check(true);
-      return { draw, awake: draw || touching || now - lastScrollAt < coastMs };
+      const wantDraw = dirty || moving || knownActive || activity.check(true);
+      wantsResult.draw = wantDraw;
+      wantsResult.awake = wantDraw || touching || now - lastScrollAt < coastMs;
+      return wantsResult;
     },
     inFlight: () => client?.inFlight() ?? 0,
     draw(now, dt) {
@@ -1134,6 +1263,12 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
     record.pendingGeometry = null;
     return false;
   };
+  const isPresentSettled = (record: SurfaceRecord): boolean =>
+    record.pendingGeometry === null &&
+    record.turn === null &&
+    record.enterFrom <= 0 &&
+    (record.labelsShown === record.options.labelsInGlass || record.labelsFrom === 0);
+
   const pollGeometry = () => {
     geometryPoll = 0;
     if (destroyed || error) return;
@@ -1141,7 +1276,7 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
     // A phone can take longer than a desktop's lost frame to deliver a resized picture, and the
     // old one would be squeezed into the new box.
     const patience = touchQuery.matches ? 40 : 12;
-    for (const record of surfaces.values()) {
+    for (const record of pendingPresent) {
       if (record.enterFrom > 0 && presentedFrame >= record.enterFrom) {
         record.enterPolls += 1;
         if (!reveal(record) && record.enterPolls < 12) waiting = true;
@@ -1151,6 +1286,7 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
       }
       if (record.pendingGeometry) record.pendingGeometry.polls += 1;
       if (takeBox(record, patience)) waiting = true;
+      if (isPresentSettled(record)) pendingPresent.delete(record);
     }
     if (waiting) geometryPoll = requestAnimationFrame(pollGeometry);
     else if (drawnFrame !== 0 && presentedFrame >= drawnFrame) releaseDrawn();
@@ -1212,14 +1348,17 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
   function onPresented(presented: number) {
     telemetry.mark("liquid-glass:first-present");
     presentedFrame = presented;
-    for (const record of surfaces.values()) {
-      if (gesture) takeBox(record, Infinity);
-      if (record.turn && presented >= record.turn.frame) {
-        showCanvases(record, record.turn.shown);
-        record.turn = null;
+    if (pendingPresent.size > 0) {
+      for (const record of pendingPresent) {
+        if (gesture && record.pendingGeometry) takeBox(record, Infinity);
+        if (record.turn && presented >= record.turn.frame) {
+          showCanvases(record, record.turn.shown);
+          record.turn = null;
+        }
+        if (!reveal(record) && (record.enterPolls < 12 || overlapping(record)) && !geometryPoll)
+          geometryPoll = requestAnimationFrame(pollGeometry);
+        if (isPresentSettled(record)) pendingPresent.delete(record);
       }
-      if (!reveal(record) && (record.enterPolls < 12 || overlapping(record)) && !geometryPoll)
-        geometryPoll = requestAnimationFrame(pollGeometry);
     }
     // Canvases resized by this frame take their new box once it reaches them (see pollGeometry).
     if (drawnFrame !== 0 && presented >= drawnFrame && !geometryPoll) releaseDrawn();
@@ -1236,12 +1375,23 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
   const mutations = new MutationObserver((records) => {
     let relevant = false;
     let restyled = false;
-    for (const record of records) {
-      if (ours(record.target) || isRevealStyle(record)) continue;
+    let lastTarget: Node | null = null;
+    let lastOurs = false;
+    for (let i = 0; i < records.length; i += 1) {
+      const record = records[i]!;
+      const target = record.target;
+      let isOurs: boolean;
+      if (target === lastTarget) {
+        isOurs = lastOurs;
+      } else {
+        lastTarget = target;
+        isOurs = lastOurs = ours(target);
+      }
+      if (isOurs || isRevealStyle(record)) continue;
       // Press elevation changes the order of independent canvases too.
       // Shared group members only reorder their DOM labels.
-      if (record.attributeName === "data-lg-press" && record.target instanceof HTMLElement) {
-        const surface = surfaces.get(record.target);
+      if (record.attributeName === "data-lg-press" && target instanceof HTMLElement) {
+        const surface = surfaces.get(target);
         if (surface) {
           ranksDirty = true;
           surface.styleDirty = true;
@@ -1256,14 +1406,13 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
       if (
         gesture &&
         record.attributeName === "style" &&
-        record.target instanceof HTMLElement &&
-        (record.target.hasAttribute("data-lg-slider-fill") ||
-          record.target.hasAttribute("data-lg-slider-track")) &&
-        transformOnlyChange(record.oldValue, record.target.getAttribute("style"))
+        target instanceof HTMLElement &&
+        (target.hasAttribute("data-lg-slider-fill") ||
+          target.hasAttribute("data-lg-slider-track")) &&
+        transformOnlyChange(record.oldValue, target.getAttribute("style"))
       )
         continue;
       relevant = true;
-      const target = record.target;
       if (record.type === "childList") {
         visibilityEpoch += 1;
         ranksDirty = true;
@@ -1280,7 +1429,12 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
         if (surface) {
           surface.cssRadii = null;
           surface.styleDirty = true;
-        } else if (!restyled && target.querySelector("[data-lg-surface]")) {
+        } else if (
+          !restyled &&
+          surfaces.size > 0 &&
+          target.childElementCount !== 0 &&
+          target.querySelector("[data-lg-surface]")
+        ) {
           // Only a change on something that contains surfaces can restack or restyle them.
           ranksDirty = true;
           restyled = true;
@@ -1300,19 +1454,26 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
     attributeOldValue: true,
   });
 
+  const resizeWrites: (() => void)[] = [];
   const resizes =
     typeof ResizeObserver !== "undefined"
       ? new ResizeObserver((entries) => {
           visibilityEpoch += 1;
-          for (const entry of entries) {
+          // Batch all offsetLeft/offsetTop reads across resized surfaces before writing styles.
+          for (let i = 0; i < entries.length; i += 1) {
+            const entry = entries[i]!;
             const record =
               entry.target instanceof HTMLElement ? surfaces.get(entry.target) : undefined;
             if (record) {
               record.cssRadii = null;
               record.styleDirty = true;
               // Before the new layout is painted; the next frame may be a few away.
-              holdPicture(record, (write) => write());
+              holdPicture(record, (write) => resizeWrites.push(write));
             }
+          }
+          if (resizeWrites.length > 0) {
+            for (let i = 0; i < resizeWrites.length; i += 1) resizeWrites[i]!();
+            resizeWrites.length = 0;
           }
           measureAll = true;
           scene.requestFrame();
@@ -1336,8 +1497,18 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
 
   const abort = new AbortController();
   const passive = { passive: true, capture: true, signal: abort.signal } as const;
+  const hasAutoStateEvent = typeof ContentVisibilityAutoStateChangeEvent !== "undefined";
   const onScroll = (event: Event) => {
     if (internalScroll(event)) return;
+    // Where `contentvisibilityautostatechange` is supported, scroll alone cannot hide a visible
+    // surface silently without firing that event; skipping the epoch bump avoids calling
+    // `checkVisibility()` on every surface on every scroll frame.
+    if (!hasAutoStateEvent) visibilityEpoch += 1;
+    lastScrollAt = performance.now();
+    measureAll = true;
+    scene.requestFrame();
+  };
+  const onResize = () => {
     visibilityEpoch += 1;
     lastScrollAt = performance.now();
     measureAll = true;
@@ -1363,8 +1534,8 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
     "animationcancel",
   ])
     window.addEventListener(type, bumpVisibility, passive);
-  window.addEventListener("resize", onScroll, passive);
-  window.visualViewport?.addEventListener("resize", onScroll, passive);
+  window.addEventListener("resize", onResize, passive);
+  window.visualViewport?.addEventListener("resize", onResize, passive);
   window.visualViewport?.addEventListener("scroll", onScroll, passive);
   window.addEventListener(
     "touchstart",
@@ -1407,10 +1578,15 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
 
   const measure = (record: SurfaceRecord, opacities: Map<Element, number>) => {
     const { element } = record;
+    if (!element.isConnected) {
+      record.computedStyle = null;
+      record.visible = false;
+      record.styleDirty = true;
+      return;
+    }
     const width = element.offsetWidth;
     const height = element.offsetHeight;
-    if (!element.isConnected || width <= 0 || height <= 0) {
-      if (!element.isConnected) record.computedStyle = null;
+    if (width <= 0 || height <= 0) {
       record.visible = false;
       record.styleDirty = true;
       return;
@@ -1437,32 +1613,53 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
       record.styleDirty = true;
     }
     const border = record.border;
-    if (border.left !== element.clientLeft || border.top !== element.clientTop)
-      record.border = { left: element.clientLeft, top: element.clientTop };
+    const cl = element.clientLeft;
+    const ct = element.clientTop;
+    if (border.left !== cl || border.top !== ct) record.border = { left: cl, top: ct };
     const restingBox = gesture ? panelBoxes.get(element) : undefined;
     const parent = record.surfaceParent?.element;
     const destination = gesture && parent ? panelBoxes.get(parent) : undefined;
-    record.screen =
-      restingBox ??
-      (destination && parent
-        ? panelChildBox(
-            element.getBoundingClientRect(),
-            parent.getBoundingClientRect(),
-            destination,
-          )
-        : fromDomRect(element.getBoundingClientRect()));
+    if (restingBox) {
+      record.screen = restingBox;
+    } else if (destination && parent) {
+      record.screen = panelChildBox(
+        element.getBoundingClientRect(),
+        parent.getBoundingClientRect(),
+        destination,
+      );
+    } else {
+      const box = element.getBoundingClientRect();
+      const prev = record.screen;
+      if (
+        !wasMeasured ||
+        box.x !== prev.x ||
+        box.y !== prev.y ||
+        box.width !== prev.width ||
+        box.height !== prev.height
+      ) {
+        record.screen = fromDomRect(box);
+      }
+    }
+    const trackOffset = touchQuery.matches || record.options.steady;
     // Where the canvas lives follows the surface's position and overflow.
     if (record.styleDirty || record.host === "sibling") {
       record.styleDirty = false;
       record.host = clipsContent(style) && style.position !== "sticky" ? "sibling" : "child";
       record.style = record.host === "sibling" ? style : null;
-      if (!touchQuery.matches && !record.options.steady)
-        record.offset = { left: element.offsetLeft, top: element.offsetTop };
+      if (!trackOffset) {
+        const ol = element.offsetLeft;
+        const ot = element.offsetTop;
+        if (ol !== record.offset.left || ot !== record.offset.top)
+          record.offset = { left: ol, top: ot };
+      }
     }
     // Every time, so a change of size is compared with where the surface last was.
-    if (touchQuery.matches || record.options.steady) {
-      if (sizeChanged) holdPicture(record, (write) => writes.push(write));
-      record.offset = { left: element.offsetLeft, top: element.offsetTop };
+    if (trackOffset) {
+      const ol = element.offsetLeft;
+      const ot = element.offsetTop;
+      if (sizeChanged) holdPicture(record, (write) => writes.push(write), ol, ot);
+      if (ol !== record.offset.left || ot !== record.offset.top)
+        record.offset = { left: ol, top: ot };
     }
     // Read now, with the rest of the read pass; glass far off screen is culled and doesn't need
     // it (read after the flush, if it turns out it does).
@@ -1481,12 +1678,22 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
     // Radii given as an option follow the size alone (a new option clears `measured`).
     if (sizeChanged || !wasMeasured || record.options.radius === null) {
       const radii = resolvedRadii(record, style);
-      if (sizeChanged || radii.some((r, i) => r !== record.radii[i])) {
+      const prevRadii = record.radii;
+      if (
+        sizeChanged ||
+        radii[0] !== prevRadii[0] ||
+        radii[1] !== prevRadii[1] ||
+        radii[2] !== prevRadii[2] ||
+        radii[3] !== prevRadii[3]
+      ) {
         record.radii = radii;
         record.shapes = null;
       }
     }
-    record.measured = true;
+    if (!wasMeasured) {
+      record.measured = true;
+      unmeasuredCount -= 1;
+    }
   };
 
   /**
@@ -1494,7 +1701,12 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
    * canvas with it at once, while the canvas still shows the last size. Phones show it for several
    * frames, so keep that picture where it was drawn until the new one arrives.
    */
-  const holdPicture = (record: SurfaceRecord, write: (change: () => void) => void) => {
+  const holdPicture = (
+    record: SurfaceRecord,
+    write: (change: () => void) => void,
+    offsetLeft?: number,
+    offsetTop?: number,
+  ) => {
     const { canvas, cast, element, offset } = record;
     if (
       (!touchQuery.matches && !record.options.steady) ||
@@ -1502,23 +1714,29 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
       !record.placed
     )
       return;
-    const dx = element.offsetLeft - offset.left;
-    const dy = element.offsetTop - offset.top;
+    const ol = offsetLeft ?? element.offsetLeft;
+    const ot = offsetTop ?? element.offsetTop;
+    const dx = ol - offset.left;
+    const dy = ot - offset.top;
     if (!dx && !dy) return;
-    record.offset = { left: offset.left + dx, top: offset.top + dy };
+    record.offset = { left: ol, top: ot };
     if (record.options.steady) keepRoom(record, [dy, -dx, -dy, dx]);
     // It no longer sits at any surface's geometry, so the next frame places it again.
     record.placed = { ...record.placed, box: { ...record.placed.box, left: NaN } };
     write(() => {
       const pending = record.pendingGeometry;
-      if (pending)
-        pending.boxes = pending.boxes.map((waiting) => ({
-          ...waiting,
-          box: movedBoxes(waiting.box, -dx, -dy),
-        }));
-      for (const { style } of cast ? [canvas, cast.canvas] : [canvas]) {
-        style.left = `${parseFloat(style.left) - dx}px`;
-        style.top = `${parseFloat(style.top) - dy}px`;
+      if (pending) {
+        const boxes = pending.boxes;
+        for (let i = 0; i < boxes.length; i += 1) {
+          const waiting = boxes[i]!;
+          boxes[i] = { ...waiting, box: movedBoxes(waiting.box, -dx, -dy) };
+        }
+      }
+      canvas.style.left = `${parseFloat(canvas.style.left) - dx}px`;
+      canvas.style.top = `${parseFloat(canvas.style.top) - dy}px`;
+      if (cast) {
+        cast.canvas.style.left = `${parseFloat(cast.canvas.style.left) - dx}px`;
+        cast.canvas.style.top = `${parseFloat(cast.canvas.style.top) - dy}px`;
       }
     });
   };
@@ -1535,7 +1753,7 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
     // Popups become inert at dismissal, before the first return frame. Keep the
     // normal bleed below so dropping the shadow never resizes the worker canvas.
     const exiting =
-      floating && record.element.hasAttribute("inert") && record.element.matches(OWN_PREVIEW);
+      floating && record.element.hasAttribute("inert") && hasOwnPreview(record.element);
     const adapts = adaptsOf(record);
     const { mix, shown, tone, labels } = record.adapt;
     const levels = adapts ? shown : null;
@@ -1585,10 +1803,10 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
       : "";
     const key = `${kind}|${String(tintAmount)}|${look}|${width}|${height}|${tint?.join(",") ?? ""}|${floating}|${exiting}|${flipping ? mix.toFixed(3) : ""}|${levelsKey}|${tone}|${adapts ? labels.toFixed(3) : ""}|${shadowLift.toFixed(3)}`;
     if (!record.material || key !== record.materialKey) {
-      const resolve = (appearance: Appearance) =>
+      const resolve = (surfaceAppearance: Appearance) =>
         resolveMaterial({
           kind,
-          appearance,
+          appearance: surfaceAppearance,
           width,
           height,
           tint,
@@ -1599,7 +1817,12 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
       // A small regular surface shows the glass its backdrop calls for, cross-fading on a flip.
       const base = flipping ? mixMaterials(resolve("light"), resolve("dark"), mix) : resolve(look);
       const adapted = adaptMaterial(base, levels, tone, adapts ? labels : undefined);
-      record.material = exiting ? { ...adapted, shadow: null } : adapted;
+      const nextMaterial = exiting ? { ...adapted, shadow: null } : adapted;
+      // Preserve the existing Material object when quantized adaptation produced identical numbers,
+      // avoiding redundant IPC material clones and keeping `steadyUpdate` cached.
+      if (!record.material || !sameMaterial(record.material, nextMaterial)) {
+        record.material = nextMaterial;
+      }
       record.materialKey = key;
       // The bleed is sized for the deepest shadow the surface can adapt to, so it doesn't change
       // (and resize the canvas) as the shadow follows the backdrop.
@@ -1607,59 +1830,65 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
       // Once lifted, keep the room: the shadow falls back at the end of a close (a spring that
       // dips past zero and back), and resizing the canvas each time it does makes it flash.
       if (record.options.shadowLift > 0) record.lifted = true;
-      const roomy = record.lifted
-        ? resolveMaterial({
-            kind,
-            appearance: look,
-            width,
-            height,
-            tint,
-            floating: true,
-            tintAmount,
-          })
-        : base;
-      const deepest = adapts
-        ? adaptMaterial(roomy, { luma: 0, contrast: 1, bright: 0, detail: 1 }, tone)
-        : roomy;
-      const shadow = materialReach(deepest, lensHeight);
-      const glass = materialReach({ ...deepest, shadow: null }, lensHeight);
+      const overhangX = Math.ceil(overhang);
       const overhangY = Math.ceil(record.options.overhangY ?? overhang);
-      record.reach = record.options.bleed ?? shadow + Math.ceil(overhang);
-      record.reachY = record.options.bleed ?? shadow + overhangY;
-      record.glassReach = glass + Math.ceil(overhang);
+      const glass = materialReach(NO_SHADOW, lensHeight);
+      record.glassReach = glass + overhangX;
       record.glassReachY = glass + overhangY;
+      if (record.options.bleed !== null) {
+        record.reach = record.options.bleed;
+        record.reachY = record.options.bleed;
+      } else {
+        const roomy = record.lifted
+          ? resolveMaterial({
+              kind,
+              appearance: look,
+              width,
+              height,
+              tint,
+              floating: true,
+              tintAmount,
+            })
+          : base;
+        const deepest = adapts ? adaptMaterial(roomy, DEEPEST_LEVELS, tone) : roomy;
+        const shadow = materialReach(deepest, lensHeight);
+        record.reach = shadow + overhangX;
+        record.reachY = shadow + overhangY;
+      }
     }
     return record.material;
   };
 
   const shapesOf = (record: SurfaceRecord): readonly Shape[] => {
     if (record.shapes) return record.shapes;
-    const extra: Shape[] = [];
-    for (const layer of record.layers.values()) extra.push(...layer);
-    const hasBody = extra.some((s) => s.role === "body");
     const smoothing = record.options.smoothing;
-    const body: Shape[] =
-      record.options.body && !hasBody
-        ? [
-            {
-              role: "body",
-              rect: { x: 0, y: 0, width: record.size.width, height: record.size.height },
-              radii: record.radii,
-              smoothing,
-              lift: 0,
-              magnify: 1,
-              alpha: 1,
-              merge: 0,
-              tint: null,
-              light: 0,
-            },
-          ]
-        : [];
-    record.shapes = [
-      ...body,
-      ...extra.map((s) => (s.smoothing === undefined ? { ...s, smoothing } : s)),
-    ];
-    return record.shapes;
+    const out: Shape[] = [];
+    let hasBody = false;
+    if (record.layers.size > 0) {
+      for (const layer of record.layers.values()) {
+        for (let i = 0; i < layer.length; i += 1) {
+          const s = layer[i]!;
+          if (s.role === "body") hasBody = true;
+          out.push(s.smoothing === undefined ? { ...s, smoothing } : s);
+        }
+      }
+    }
+    if (record.options.body && !hasBody) {
+      out.unshift({
+        role: "body",
+        rect: { x: 0, y: 0, width: record.size.width, height: record.size.height },
+        radii: record.radii,
+        smoothing,
+        lift: 0,
+        magnify: 1,
+        alpha: 1,
+        merge: 0,
+        tint: null,
+        light: 0,
+      });
+    }
+    record.shapes = out;
+    return out;
   };
 
   const writes: (() => void)[] = [];
@@ -1685,14 +1914,25 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
     }
   };
 
-  const stepMotion = (now: number, dt: number): { moving: boolean; layoutMoving: boolean } => {
+  /** Cached `activity.peek()` across `stepMotion` so `layoutChanged` never flushes styles mid-write. */
+  let steppingMotion = false;
+  let stepActivity = false;
+  const stepMotion = (now: number, dt: number): boolean => {
+    if (animations.size === 0) {
+      moving = false;
+      layoutMoving = false;
+      return false;
+    }
+    stepActivity = activity.peek();
+    steppingMotion = true;
     let stillMoving = false;
     let stillLayoutMoving = false;
     motionAt = now;
     // Write transforms before shape-only callbacks measure them. A group can
     // register before the spring moving its children, leaving the glass a frame
     // behind the icons if we only follow registration order.
-    for (const layoutPhase of [true, false]) {
+    for (let p = 0; p < LAYOUT_PHASES.length; p += 1) {
+      const layoutPhase = LAYOUT_PHASES[p]!;
       for (const [callback, movesLayout] of animations) {
         if (movesLayout !== layoutPhase) continue;
         try {
@@ -1709,15 +1949,90 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
       }
     }
     motionAt = NaN;
+    steppingMotion = false;
     moving = stillMoving;
     layoutMoving = stillLayoutMoving;
-    return { moving: stillMoving, layoutMoving: stillLayoutMoving };
+    return stillLayoutMoving;
+  };
+
+  const adaptParentOf = (record: SurfaceRecord): SurfaceRecord | null => {
+    const parent = record.surfaceParent;
+    return parent?.visible && adaptsOf(parent) ? parent : null;
   };
 
   /** Scratch reused per frame (cleared before and after draw so DOM nodes are never retained). */
   const frameOpacities = new Map<Element, number>();
   const frameAdapted = new Set<SurfaceRecord>();
+
+  const adaptSurface = (record: SurfaceRecord, dt: number): void => {
+    if (frameAdapted.has(record)) return;
+    frameAdapted.add(record);
+    const leader = adaptGroups.get(record)?.[0];
+    record.adaptParent = adaptParentOf(record) ?? (leader && leader !== record ? leader : null);
+    if (record.adaptParent) adaptSurface(record.adaptParent, dt);
+    const input = adaptInputOf(record);
+    // Without adapting, labels take the tint's tone, or else the appearance's.
+    const fixedTone = input.tintTone ?? input.appearance;
+    const adapts = adaptsOf(record);
+    if (!adapts) {
+      if (record.adapt.tone !== fixedTone || record.adapt.shown)
+        record.adapt = {
+          ...initialAdapt(input.appearance),
+          tone: fixedTone,
+          labels: fixedTone === "dark" ? 1 : 0,
+        };
+    } else {
+      const next = stepAdapt(record.adapt, input, dt, motionQuery.matches);
+      const parentAdapt = record.adaptParent?.adapt;
+      const state = next.state;
+      record.adapt =
+        parentAdapt &&
+        (state.tone !== parentAdapt.tone ||
+          state.mix !== parentAdapt.mix ||
+          state.labels !== parentAdapt.labels ||
+          state.pending !== parentAdapt.pending ||
+          state.pendingFor !== parentAdapt.pendingFor)
+          ? {
+              ...state,
+              tone: parentAdapt.tone,
+              mix: parentAdapt.mix,
+              labels: parentAdapt.labels,
+              pending: parentAdapt.pending,
+              pendingFor: parentAdapt.pendingFor,
+            }
+          : state;
+      if (next.moving) moving = true;
+    }
+    const tone = adapts ? record.adapt.tone : fixedTone;
+    // While the labels fade to a new tone, their color transitions with them (see styles.ts).
+    const fading = adapts && record.adapt.labels !== (tone === "dark" ? 1 : 0);
+    if (fading !== record.fading) {
+      record.fading = fading;
+      writes.push(() => {
+        if (fading) record.element.setAttribute("data-lg-fading", "");
+        else {
+          record.element.removeAttribute("data-lg-fading");
+          // The capture may hold the labels mid-fade.
+          capture?.invalidate(record.element);
+        }
+      });
+    }
+    if (tone !== record.tone) {
+      record.tone = tone;
+      writes.push(() => {
+        record.element.setAttribute("data-lg-tone", tone);
+        // Label colors may follow the tone; what the capture holds of them must too.
+        capture?.invalidate(record.element);
+        for (const listener of record.toneListeners) listener(tone);
+      });
+    }
+  };
+
   let roomTimer = 0;
+  const onRoomTimer = () => {
+    roomTimer = 0;
+    scene.requestFrame();
+  };
   /** Scratch for the cull test: the larger of each side's bleed now and as last placed. */
   const cullBleed: [number, number, number, number] = [0, 0, 0, 0];
   const draw = (now: number, dt: number): boolean => {
@@ -1726,21 +2041,14 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
     lightTurning = false;
     // Measure newly added surfaces before motion callbacks run, so callbacks reading `surface.size`
     // (such as a callout placing its tip) produce real shapes on the very first frame.
-    let unmeasured = false;
-    for (const record of surfaces.values()) {
-      if (!record.measured) {
-        unmeasured = true;
-        break;
-      }
-    }
-    if (unmeasured) {
+    if (unmeasuredCount > 0) {
       frameOpacities.clear();
       for (const record of surfaces.values()) if (!record.measured) measure(record, frameOpacities);
       frameOpacities.clear();
     }
     // Motion first: callbacks may write styles that the measurement then reads.
     const wasLayoutMoving = layoutMoving;
-    const stepped = stepMotion(now, dt);
+    const steppedLayoutMoving = stepMotion(now, dt);
     dirty = false;
     // Before the engine has loaded, motion still runs; there is just nothing to draw with yet.
     if (error || destroyed || !client || !capture) return false;
@@ -1748,7 +2056,9 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
     if (ranksDirty) {
       ranksDirty = false;
       groupsDirty = true;
-      const ranks = rankSurfaces([...surfaces.keys()].filter((element) => element.isConnected));
+      const connected: HTMLElement[] = [];
+      for (const element of surfaces.keys()) if (element.isConnected) connected.push(element);
+      const ranks = rankSurfaces(connected);
       for (const record of surfaces.values()) {
         record.rank = ranks.get(record.element) ?? 0;
         // Which surface one sits in changes only with the tree or the set of surfaces, and
@@ -1774,102 +2084,44 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
     // skip re-measuring every unrelated surface on screen.
     const animating =
       activity.peek() ||
-      (!(measureAll || wasLayoutMoving || stepped.layoutMoving) && activity.active);
+      (!(measureAll || wasLayoutMoving || steppedLayoutMoving) && activity.active);
     // A running animation may also flip what hides glass (`content-visibility` is discrete).
     if (animating) visibilityEpoch += 1;
-    const all = measureAll || wasLayoutMoving || stepped.layoutMoving || animating;
+    const all = measureAll || wasLayoutMoving || steppedLayoutMoving || animating;
     measureAll = false;
     const opacities = frameOpacities;
     opacities.clear();
     let measuredAny = false;
-    telemetry.time(TelemetryCounter.measure, () => {
-      for (const record of surfaces.values()) {
-        if (!all && record.measured) continue;
-        measure(record, opacities);
-        measuredAny = true;
+    if (all || unmeasuredCount > 0) {
+      const measureStart = telemetry.enabled ? performance.now() : -1;
+      try {
+        for (const record of surfaces.values()) {
+          if (!all && record.measured) continue;
+          measure(record, opacities);
+          measuredAny = true;
+        }
+      } finally {
+        if (measureStart >= 0)
+          telemetry.tick(TelemetryCounter.measure, performance.now() - measureStart);
       }
-    });
+    } else if (telemetry.enabled) {
+      telemetry.tick(TelemetryCounter.measure, 0);
+    }
 
     // Adapting to the backdrop: ease readings in, resolve tones, run flips. Glass inside glass
     // (a button on a toolbar) takes the tone and flip of the glass it sits on, as symbols on
     // glass follow their glass; it keeps its own readings for dimming, shadow and frost. Glass
     // grouped with its neighbours takes the tone and flip of the group's largest glass, and the
     // group's readings (see `onBackdrop`).
-    const parentOf = (record: SurfaceRecord): SurfaceRecord | null => {
-      const parent = record.surfaceParent;
-      return parent?.visible && adaptsOf(parent) ? parent : null;
-    };
     // Groups follow what was measured, options and appearance: with none of them changed, the
     // last frame's groups stand.
     if (measuredAny || groupsDirty) {
       groupsDirty = false;
-      groupAdaptiveSurfaces(parentOf);
+      groupAdaptiveSurfaces(adaptParentOf);
     }
     const adapted = frameAdapted;
     adapted.clear();
-    const adapt = (record: SurfaceRecord) => {
-      if (adapted.has(record)) return;
-      adapted.add(record);
-      const leader = adaptGroups.get(record)?.[0];
-      record.adaptParent = parentOf(record) ?? (leader && leader !== record ? leader : null);
-      if (record.adaptParent) adapt(record.adaptParent);
-      const input = adaptInputOf(record);
-      // Without adapting, labels take the tint's tone, or else the appearance's.
-      const fixedTone = input.tintTone ?? input.appearance;
-      if (!adaptsOf(record)) {
-        if (record.adapt.tone !== fixedTone || record.adapt.shown)
-          record.adapt = {
-            ...initialAdapt(input.appearance),
-            tone: fixedTone,
-            labels: fixedTone === "dark" ? 1 : 0,
-          };
-      } else {
-        const next = stepAdapt(record.adapt, input, dt, motionQuery.matches);
-        const host = record.adaptParent?.adapt;
-        const state = next.state;
-        record.adapt =
-          host &&
-          (state.tone !== host.tone ||
-            state.mix !== host.mix ||
-            state.labels !== host.labels ||
-            state.pending !== host.pending ||
-            state.pendingFor !== host.pendingFor)
-            ? {
-                ...state,
-                tone: host.tone,
-                mix: host.mix,
-                labels: host.labels,
-                pending: host.pending,
-                pendingFor: host.pendingFor,
-              }
-            : state;
-        if (next.moving) moving = true;
-      }
-      const tone = adaptsOf(record) ? record.adapt.tone : fixedTone;
-      // While the labels fade to a new tone, their color transitions with them (see styles.ts).
-      const fading = adaptsOf(record) && record.adapt.labels !== (tone === "dark" ? 1 : 0);
-      if (fading !== record.fading) {
-        record.fading = fading;
-        writes.push(() => {
-          if (fading) record.element.setAttribute("data-lg-fading", "");
-          else {
-            record.element.removeAttribute("data-lg-fading");
-            // The capture may hold the labels mid-fade.
-            capture?.invalidate(record.element);
-          }
-        });
-      }
-      if (tone !== record.tone) {
-        record.tone = tone;
-        writes.push(() => {
-          record.element.setAttribute("data-lg-tone", tone);
-          // Label colors may follow the tone; what the capture holds of them must too.
-          capture?.invalidate(record.element);
-          for (const listener of record.toneListeners) listener(tone);
-        });
-      }
-    };
-    for (const record of surfaces.values()) if (record.visible) adapt(record);
+    for (const record of surfaces.values()) if (record.visible) adaptSurface(record, dt);
 
     restartCaptureIfBackdropChanged();
     // Nothing is written between the read pass and the flush: the capture may take the rects
@@ -1902,25 +2154,29 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
 
     const frames: SurfaceUpdate[] = [];
     const offscreen: SurfacePlace[] = [];
-    const viewport = {
-      width: window.innerWidth,
-      height: window.innerHeight,
-      dpr: window.devicePixelRatio || 1,
-    };
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const vdpr = window.devicePixelRatio || 1;
+    if (vw !== lastViewport.width || vh !== lastViewport.height || vdpr !== lastViewport.dpr) {
+      lastViewport = { width: vw, height: vh, dpr: vdpr };
+    }
+    const viewport = lastViewport;
     // A page laid out anew has no use for the canvases it kept.
-    if (viewport.width !== lastViewportWidth)
+    if (vw !== lastViewportWidth)
       for (const record of surfaces.values()) {
         record.room = null;
         if (record.cast) record.cast.room = null;
       }
-    lastViewportWidth = viewport.width;
-    lastViewportHeight = viewport.height;
+    lastViewportWidth = vw;
+    lastViewportHeight = vh;
     const page = doc.documentElement;
     // Canvases reach past their surfaces; near the right or bottom edge of the page that would
     // make it scroll. When the page's overflow on an axis is no more than what canvases added
     // last frame, it is theirs, and their sides on that axis are trimmed to the page's size.
-    const trimRight = page.scrollWidth - page.clientWidth <= overhang + 1;
-    const trimBottom = page.scrollHeight - page.clientHeight <= overhangBottom + 1;
+    const pageWidth = surfaces.size > 0 ? page.clientWidth : 0;
+    const pageHeight = surfaces.size > 0 ? page.clientHeight : 0;
+    const trimRight = surfaces.size > 0 && page.scrollWidth - pageWidth <= overhang + 1;
+    const trimBottom = surfaces.size > 0 && page.scrollHeight - pageHeight <= overhangBottom + 1;
     let reached = 0;
     let reachedBottom = 0;
     let roomUntil = Infinity;
@@ -1933,8 +2189,10 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
           record.canvas.style.display !== "none" &&
           record.turn?.shown !== false
         ) {
-          if (gesture && hidden) record.turn = { shown: false, frame: sequence + 1 };
-          else writes.push(() => showCanvases(record, false));
+          if (gesture && hidden) {
+            record.turn = { shown: false, frame: sequence + 1 };
+            pendingPresent.add(record);
+          } else writes.push(() => showCanvases(record, false));
           // Shown again, the canvas is placed and shown afresh.
           record.placed = null;
         }
@@ -1952,20 +2210,28 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
         if (parent.enterFrom === 0 || since < ENTER_EVERY) continue;
         enteredAt = sequence + 1;
       }
+      let surfaceMaterial = materialOf(record);
       if (
         held &&
         record.placed &&
         !record.pendingGeometry &&
         record.sentShapes === record.shapes &&
+        (record.sentMaterial === surfaceMaterial ||
+          (record.specular !== null &&
+            record.specular.base === surfaceMaterial &&
+            record.sentMaterial === record.specular.material)) &&
         !record.culled &&
         // Once sent it is on its way. Now and then WebKit loses a canvas's first picture, though:
         // if it is not there soon after the worker showed it, it is drawn again.
         (record.enterFrom === -1 || (record.enterFrom > 0 && record.enterPolls < 2))
       ) {
-        offscreen.push({ id: record.id, screen: record.screen, size: record.size });
+        let place = record.steadyPlace;
+        if (!place || place.screen !== record.screen || place.size !== record.size) {
+          place = record.steadyPlace = { id: record.id, screen: record.screen, size: record.size };
+        }
+        offscreen.push(place);
         continue;
       }
-      let surfaceMaterial = materialOf(record);
       if (specularOf(record)) {
         const s = record.screen;
         const turn = approachAngle(
@@ -1994,172 +2260,302 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
       let right = reach;
       let bottom = reachY;
       if (record.style?.position !== "fixed") {
-        const room = (page.clientWidth - (record.screen.x + record.screen.width)) / (scaleX || 1);
-        if (trimRight) right = Math.min(reach, Math.max(0, Math.floor(room)));
-        reached = Math.max(reached, (reach - Math.max(0, room)) * scaleX);
-        const below =
-          (page.clientHeight - (record.screen.y + record.screen.height)) / (scaleY || 1);
+        const roomX = (pageWidth - (record.screen.x + record.screen.width)) / (scaleX || 1);
+        if (trimRight) right = Math.min(reach, Math.max(0, Math.floor(roomX)));
+        reached = Math.max(reached, (reach - Math.max(0, roomX)) * scaleX);
+        const below = (pageHeight - (record.screen.y + record.screen.height)) / (scaleY || 1);
         if (trimBottom) bottom = Math.min(reachY, Math.max(0, Math.floor(below)));
         reachedBottom = Math.max(reachedBottom, (reachY - Math.max(0, below)) * scaleY);
       }
-      const { host, options } = record;
-      const all: Bleed = [reachY, right, bottom, reach];
+      const { host: canvasHost, options: surfaceOpts } = record;
       // Popups come and go whole, and what a given bleed is for only its owner knows.
-      const split = gesture && host === "child" && !options.floating && options.bleed === null;
+      const split =
+        gesture && canvasHost === "child" && !surfaceOpts.floating && surfaceOpts.bleed === null;
       if (!split && record.cast) {
         const { canvas } = record.cast;
         record.cast = null;
         writes.push(() => canvas.remove());
       }
-      if (split && !record.cast && options.body && reach - record.glassReach >= CAST_WORTH_PX) {
+      if (split && !record.cast && surfaceOpts.body && reach - record.glassReach >= CAST_WORTH_PX) {
         const canvas = createSurfaceCanvas(doc);
         // Under the glass, which stays the first of the surface's canvases.
         canvas.style.zIndex = "-2";
-        record.cast = { canvas, bleed: all, room: null };
+        record.cast = { canvas, bleed: [reachY, right, bottom, reach], room: null };
         client.attach(record.id, canvas, true);
       }
       const { cast } = record;
       if (cast) {
-        cast.room = enough(cast.room, all);
-        cast.bleed = cast.room ?? all;
+        const keptCast = enough4(cast.room, reachY, right, bottom, reach);
+        cast.room = keptCast;
+        if (keptCast) {
+          cast.bleed = keptCast;
+        } else {
+          const cb = cast.bleed;
+          if (cb[0] !== reachY || cb[1] !== right || cb[2] !== bottom || cb[3] !== reach)
+            cast.bleed = [reachY, right, bottom, reach];
+        }
       }
-      const full = cast ? capBleed(all, record.glassReach, record.glassReachY) : all;
-      const rest = restingRoom(options.lensHeight);
-      const snug = split ? capBleed(full, rest.x, rest.y) : full;
-      const roomy =
-        snug.every((side, i) => full[i]! - side < room.worthPx) ||
-        record.watch.wants(
-          shapesOf(record),
-          record.size,
-          cast ? 0 : reach - record.glassReach,
-          rest,
-          now,
-        );
-      const own = roomy ? full : snug;
-      record.room = enough(record.room, own);
-      const bleed = record.room ?? own;
+      const shapes = shapesOf(record);
+      let fullTop = reachY;
+      let fullRight = right;
+      let fullBottom = bottom;
+      let fullLeft = reach;
+      if (cast) {
+        fullTop = Math.min(fullTop, record.glassReachY);
+        fullRight = Math.min(fullRight, record.glassReach);
+        fullBottom = Math.min(fullBottom, record.glassReachY);
+        fullLeft = Math.min(fullLeft, record.glassReach);
+      }
+      let ownTop = fullTop;
+      let ownRight = fullRight;
+      let ownBottom = fullBottom;
+      let ownLeft = fullLeft;
+      let roomy = true;
+      if (split) {
+        const rest = restingRoom(surfaceOpts.lensHeight);
+        const snugTop = Math.min(fullTop, rest.y);
+        const snugRight = Math.min(fullRight, rest.x);
+        const snugBottom = Math.min(fullBottom, rest.y);
+        const snugLeft = Math.min(fullLeft, rest.x);
+        roomy =
+          (fullTop - snugTop < room.worthPx &&
+            fullRight - snugRight < room.worthPx &&
+            fullBottom - snugBottom < room.worthPx &&
+            fullLeft - snugLeft < room.worthPx) ||
+          record.watch.wants(shapes, record.size, cast ? 0 : reach - record.glassReach, rest, now);
+        if (!roomy) {
+          ownTop = snugTop;
+          ownRight = snugRight;
+          ownBottom = snugBottom;
+          ownLeft = snugLeft;
+        }
+      }
+      const keptRoom = enough4(record.room, ownTop, ownRight, ownBottom, ownLeft);
+      record.room = keptRoom;
+      const bTop = keptRoom ? keptRoom[0] : ownTop;
+      const bRight = keptRoom ? keptRoom[1] : ownRight;
+      const bBottom = keptRoom ? keptRoom[2] : ownBottom;
+      const bLeft = keptRoom ? keptRoom[3] : ownLeft;
       const was = record.bleed;
-      if (bleed.some((side, i) => side !== was[i])) record.bleed = bleed;
+      if (bTop !== was[0] || bRight !== was[1] || bBottom !== was[2] || bLeft !== was[3])
+        record.bleed = keptRoom ?? [bTop, bRight, bBottom, bLeft];
       // Off screen, child canvases keep their last picture and box while sibling canvases hide so
       // a jumped off-screen surface never leaves stale glass at its old box. The worker only hears
       // where the surface is; enter and label handoff wait until it first reaches the viewport. A
       // canvas still taking a new box counts as on screen.
       const canvasBleed = record.placedBleed;
       const outer = cast?.bleed ?? canvasBleed;
-      cullBleed[0] = Math.max(record.bleed[0], canvasBleed[0], outer[0]);
-      cullBleed[1] = Math.max(record.bleed[1], canvasBleed[1], outer[1]);
-      cullBleed[2] = Math.max(record.bleed[2], canvasBleed[2], outer[2]);
-      cullBleed[3] = Math.max(record.bleed[3], canvasBleed[3], outer[3]);
+      cullBleed[0] = Math.max(bTop, canvasBleed[0], outer[0]);
+      cullBleed[1] = Math.max(bRight, canvasBleed[1], outer[1]);
+      cullBleed[2] = Math.max(bBottom, canvasBleed[2], outer[2]);
+      cullBleed[3] = Math.max(bLeft, canvasBleed[3], outer[3]);
       record.culled =
         record.pendingGeometry === null &&
         !reachesViewport(
           record.screen,
           record.size,
           cullBleed,
-          shapesOf(record),
+          shapes,
           surfaceMaterial.frost,
           viewport,
         );
       if (record.culled) {
         // A sibling canvas copies its surface's transform explicitly; hiding it while culled
         // prevents a jumped off-screen surface from leaving stale glass behind at its old box.
-        if (record.host === "sibling" && record.canvas.style.display !== "none") {
+        if (canvasHost === "sibling" && record.canvas.style.display !== "none") {
           writes.push(() => showCanvases(record, false));
           record.placed = null;
         }
-        offscreen.push({ id: record.id, screen: record.screen, size: record.size });
+        let place = record.steadyPlace;
+        if (!place || place.screen !== record.screen || place.size !== record.size) {
+          place = record.steadyPlace = { id: record.id, screen: record.screen, size: record.size };
+        }
+        offscreen.push(place);
         continue;
       }
-      if (record.enterFrom === 0) record.enterFrom = sequence + 1;
+      if (record.enterFrom === 0) {
+        record.enterFrom = sequence + 1;
+        pendingPresent.add(record);
+      }
       // After expansion the old bitmap can still be at the compact icon's position.
       // Leave the native tabs visible until all of this bar's new icons have been sent.
       const labelsInGlass =
-        record.options.labelsInGlass &&
-        (!record.options.steady || record.labelsFrom > 0 || capture.settled(record.id));
+        surfaceOpts.labelsInGlass &&
+        (!surfaceOpts.steady || record.labelsFrom > 0 || capture.settled(record.id));
       if (labelsInGlass !== record.labelsShown && !record.labelsFrom) {
         record.labelsFrom = sequence + 1;
         record.labelsPolls = 0;
+        pendingPresent.add(record);
       }
       if (Number.isNaN(record.opacity)) record.opacity = opacityProduct(record.element, opacities);
       record.placedBleed = record.bleed;
       if (roomy && record.watch.until > now) roomUntil = Math.min(roomUntil, record.watch.until);
-      const update: Mutable<SurfaceUpdate> = {
-        id: record.id,
-        rank: record.rank,
-        screen: record.screen,
-        size: record.size,
-        opacity: record.opacity,
-        bleed: record.bleed,
-        ...(cast && { cast: cast.bleed }),
-        labelsInGlass,
-      };
       // Only what changed crosses to the worker, which keeps the rest.
-      const shapes = shapesOf(record);
-      if (shapes !== record.sentShapes) update.shapes = record.sentShapes = shapes;
-      if (surfaceMaterial !== record.sentMaterial)
-        update.material = record.sentMaterial = surfaceMaterial;
-      frames.push(update);
+      const shapesChanged = shapes !== record.sentShapes;
+      const materialChanged = surfaceMaterial !== record.sentMaterial;
+      const castBleed = cast ? cast.bleed : undefined;
+      if (shapesChanged || materialChanged) {
+        const update: Mutable<SurfaceUpdate> = {
+          id: record.id,
+          rank: record.rank,
+          screen: record.screen,
+          size: record.size,
+          opacity: record.opacity,
+          bleed: record.bleed,
+          ...(castBleed && { cast: castBleed }),
+          labelsInGlass,
+        };
+        if (shapesChanged) update.shapes = record.sentShapes = shapes;
+        if (materialChanged) update.material = record.sentMaterial = surfaceMaterial;
+        record.steadyUpdate = null;
+        frames.push(update);
+      } else {
+        let steady = record.steadyUpdate;
+        if (
+          !steady ||
+          steady.rank !== record.rank ||
+          steady.screen !== record.screen ||
+          steady.size !== record.size ||
+          steady.opacity !== record.opacity ||
+          steady.bleed !== record.bleed ||
+          steady.cast !== castBleed ||
+          steady.labelsInGlass !== labelsInGlass
+        ) {
+          steady = record.steadyUpdate = {
+            id: record.id,
+            rank: record.rank,
+            screen: record.screen,
+            size: record.size,
+            opacity: record.opacity,
+            bleed: record.bleed,
+            ...(castBleed && { cast: castBleed }),
+            labelsInGlass,
+          };
+        }
+        frames.push(steady);
+      }
       const { canvas, element } = record;
-      const boxFor = (around: Bleed) =>
-        canvasGeometry(record.size, record.border, around, host, record.offset);
-      const castBox = cast && boxFor(cast.bleed);
-      const box: SurfaceBox = { ...boxFor(record.bleed), cast: castBox };
+      const baseX = canvasHost === "child" ? -record.border.left : record.offset.left;
+      const baseY = canvasHost === "child" ? -record.border.top : record.offset.top;
+      const gLeft = baseX - bLeft;
+      const gTop = baseY - bTop;
+      const gWidth = record.size.width + bLeft + bRight;
+      const gHeight = record.size.height + bTop + bBottom;
+      let cLeft = 0;
+      let cTop = 0;
+      let cWidth = 0;
+      let cHeight = 0;
+      if (cast) {
+        const cb = cast.bleed;
+        cLeft = baseX - cb[3];
+        cTop = baseY - cb[0];
+        cWidth = record.size.width + cb[3] + cb[1];
+        cHeight = record.size.height + cb[0] + cb[2];
+      }
       const mirrored = record.style ? siblingStyles(record.style, record.size, record.bleed) : null;
       const last = record.placed;
-      const sized = last === null || !sameBoxes(last.box, box);
+      const lastBox = last?.box ?? null;
+      const lastCast = lastBox?.cast ?? null;
+      const sized =
+        lastBox === null ||
+        lastBox.left !== gLeft ||
+        lastBox.top !== gTop ||
+        lastBox.width !== gWidth ||
+        lastBox.height !== gHeight ||
+        (cast !== null) !== (lastCast !== null) ||
+        (cast !== null &&
+          lastCast !== null &&
+          (lastCast.left !== cLeft ||
+            lastCast.top !== cTop ||
+            lastCast.width !== cWidth ||
+            lastCast.height !== cHeight));
       const misplaced =
-        host === "child"
+        canvasHost === "child"
           ? canvas.parentNode !== element || element.firstChild !== canvas
           : canvas.nextSibling !== element;
-      if (cast && castBox && cast.canvas.parentNode !== element)
-        writes.push(() => {
-          writeBox(cast.canvas, castBox);
-          record.canvas.after(cast.canvas);
-        });
-      if (sized || last.host !== host || !sameMirror(last.mirrored, mirrored) || misplaced) {
-        const shown = canvas.style.display !== "none";
-        const placed = (last !== null || record.turn?.shown === false) && !misplaced && shown;
-        const returns = gesture && !shown && !misplaced && record.enterFrom === -1;
-        if (returns) {
-          if (!record.turn?.shown) record.turn = { shown: true, frame: sequence + 1 };
-        } else record.turn = null;
-        record.placed = { host, box, mirrored };
-        writes.push(() => {
-          if (misplaced) {
-            placeCanvas(canvas, element, host);
-            if (host === "child") resetSiblingStyles(canvas);
-          }
-          if (mirrored) Object.assign(canvas.style, mirrored);
-          if (!returns) showCanvases(record, true);
-          // A canvas already showing a frame keeps its box until the frame for the new box is
-          // presented; a new or re-shown one takes it at once.
-          if ((placed || returns) && sized) {
-            const dpr = window.devicePixelRatio || 1;
-            const pending = (record.pendingGeometry ??= { boxes: [], polls: 0 });
-            if (pending.boxes.length >= 12) pending.boxes.shift();
-            pending.boxes.push({
-              box,
-              frame: sequence,
-              pixels: {
-                width: Math.min(8192, Math.max(1, Math.ceil(box.width * dpr))),
-                height: Math.min(8192, Math.max(1, Math.ceil(box.height * dpr))),
-              },
-            });
-            if (!geometryPoll) geometryPoll = requestAnimationFrame(pollGeometry);
-          } else {
-            record.pendingGeometry = null;
-            writeBoxes(record, box);
-          }
-        });
+      const needCastMount = cast !== null && cast.canvas.parentNode !== element;
+      if (
+        sized ||
+        last === null ||
+        last.host !== canvasHost ||
+        !sameMirror(last.mirrored, mirrored) ||
+        misplaced ||
+        needCastMount
+      ) {
+        const castBox: Box | null = cast
+          ? { left: cLeft, top: cTop, width: cWidth, height: cHeight }
+          : null;
+        if (needCastMount && castBox) {
+          const castCanvas = cast.canvas;
+          writes.push(() => {
+            writeBox(castCanvas, castBox);
+            record.canvas.after(castCanvas);
+          });
+        }
+        if (
+          sized ||
+          last === null ||
+          last.host !== canvasHost ||
+          !sameMirror(last.mirrored, mirrored) ||
+          misplaced
+        ) {
+          const box: SurfaceBox = {
+            left: gLeft,
+            top: gTop,
+            width: gWidth,
+            height: gHeight,
+            cast: castBox,
+          };
+          const shown = canvas.style.display !== "none";
+          const placed = (last !== null || record.turn?.shown === false) && !misplaced && shown;
+          const returns = gesture && !shown && !misplaced && record.enterFrom === -1;
+          if (returns) {
+            if (!record.turn?.shown) {
+              record.turn = { shown: true, frame: sequence + 1 };
+              pendingPresent.add(record);
+            }
+          } else record.turn = null;
+          record.placed = { host: canvasHost, box, mirrored };
+          const dpr = viewport.dpr;
+          writes.push(() => {
+            if (misplaced) {
+              placeCanvas(canvas, element, canvasHost);
+              if (canvasHost === "child") resetSiblingStyles(canvas);
+            }
+            if (mirrored) Object.assign(canvas.style, mirrored);
+            if (!returns) showCanvases(record, true);
+            // A canvas already showing a frame keeps its box until the frame for the new box is
+            // presented; a new or re-shown one takes it at once.
+            if ((placed || returns) && sized) {
+              const pending = (record.pendingGeometry ??= { boxes: [], polls: 0 });
+              if (pending.boxes.length >= 12) pending.boxes.shift();
+              pending.boxes.push({
+                box,
+                frame: sequence,
+                pixels: {
+                  width: Math.min(8192, Math.max(1, Math.ceil(box.width * dpr))),
+                  height: Math.min(8192, Math.max(1, Math.ceil(box.height * dpr))),
+                },
+              });
+              pendingPresent.add(record);
+              if (!geometryPoll) geometryPoll = requestAnimationFrame(pollGeometry);
+            } else {
+              record.pendingGeometry = null;
+              writeBoxes(record, box);
+            }
+          });
+        }
       }
     }
     overhang = reached;
     overhangBottom = reachedBottom;
     // Glass that lies still again gives its room back, in a frame of its own.
-    window.clearTimeout(roomTimer);
-    roomTimer = Number.isFinite(roomUntil)
-      ? window.setTimeout(() => scene.requestFrame(), Math.max(1, roomUntil - now + 1))
-      : 0;
+    if (roomTimer) {
+      window.clearTimeout(roomTimer);
+      roomTimer = 0;
+    }
+    if (Number.isFinite(roomUntil))
+      roomTimer = window.setTimeout(onRoomTimer, Math.max(1, roomUntil - now + 1));
 
     sequence += 1;
     client.frame({
@@ -2171,7 +2567,10 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
       offscreen,
     });
     // Layout writes only after everything was read and posted.
-    for (const write of writes.splice(0)) write();
+    if (writes.length > 0) {
+      const batch = writes.splice(0);
+      for (let i = 0; i < batch.length; i += 1) batch[i]!();
+    }
     opacities.clear();
     adapted.clear();
     // Highlights still easing towards the light keep frames coming.
@@ -2227,9 +2626,10 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
     // Positioned, so the canvas is placed against it; undone on removal. The computed style is
     // read before the canvas goes in, and not at all when the element is positioned inline:
     // each read can restyle the page, once per surface when many mount together.
-    const madeRelative =
-      !positionedInline.has(element.style.position) &&
-      getComputedStyle(element).position === "static";
+    const computed = !positionedInline.has(element.style.position)
+      ? getComputedStyle(element)
+      : null;
+    const madeRelative = computed !== null && computed.position === "static";
     const priorIsolation = element.style.isolation;
     const canvas = createSurfaceCanvas(doc);
     element.prepend(canvas);
@@ -2239,7 +2639,9 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
     element.setAttribute("data-lg-appearance", surfaceOptions.appearance ?? appearance());
     // Until the first reading arrives (a frame or two), the tone is the tint's or the appearance.
     const startTone =
-      tintToneOf(surfaceOptions.tint ?? null, element) ?? surfaceOptions.appearance ?? appearance();
+      tintToneOf(surfaceOptions.tint ?? null, element, computed) ??
+      surfaceOptions.appearance ??
+      appearance();
     element.setAttribute("data-lg-tone", startTone);
 
     // The handle reads the record lazily; both are created before anything calls it.
@@ -2265,74 +2667,185 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
         };
       },
       setShapes(shapes, layer = "") {
-        if (shapes.length === 0) record.layers.delete(layer);
-        else record.layers.set(layer, shapes);
+        if (shapes.length === 0) {
+          if (!record.layers.delete(layer)) return;
+        } else {
+          if (record.layers.get(layer) === shapes) return;
+          record.layers.set(layer, shapes);
+        }
         record.shapes = null;
         scene.requestFrame();
       },
       update(next) {
         const o = record.options;
+        let changed = false;
+        let materialDirty = false;
+        let shapesDirty = false;
         if ("radius" in next) {
-          o.radius = next.radius ?? null;
-          record.cssRadii = null;
-          record.styleDirty = true;
-          record.measured = false;
-        }
-        if ("smoothing" in next) o.smoothing = smoothingOf(next.smoothing);
-        if ("material" in next) o.material = next.material ?? null;
-        if ("tint" in next) o.tint = next.tint ?? null;
-        if ("bleed" in next) o.bleed = next.bleed ?? null;
-        if ("overhang" in next) o.overhang = next.overhang ?? 0;
-        if ("overhangY" in next) o.overhangY = next.overhangY;
-        if ("lensHeight" in next) {
-          o.lensHeight = next.lensHeight ?? 0;
-          motionDirty = true;
-        }
-        if ("floating" in next) o.floating = next.floating ?? false;
-        if ("appearance" in next) {
-          o.appearance = next.appearance ?? null;
-          element.setAttribute("data-lg-appearance", lookOf(record));
-        }
-        if ("body" in next && (next.body ?? true) !== o.body) {
-          o.body = next.body ?? true;
-          motionDirty = true;
-          element.toggleAttribute(
-            "data-lg-fallback",
-            o.body && (!!error || (record.enterFrom !== -1 && previewsFallback(element, true))),
-          );
-          capture?.invalidate(element);
-        }
-        if ("adaptive" in next) o.adaptive = next.adaptive ?? null;
-        if ("shadowLift" in next) o.shadowLift = next.shadowLift ?? 0;
-        if ("steady" in next) o.steady = next.steady ?? false;
-        if ("specular" in next) {
-          o.specular = next.specular ?? null;
-          syncLight();
-        }
-        if ("labelsInGlass" in next && (next.labelsInGlass ?? false) !== o.labelsInGlass) {
-          o.labelsInGlass = next.labelsInGlass ?? false;
-          record.labelsFrom = 0;
-          // On a folding bar, the last glass frame still contains the expanded icons.
-          // Wait for the first native frame before revealing their DOM counterparts.
-          if (!o.steady || o.labelsInGlass) {
-            record.labelsShown = false;
-            element.removeAttribute("data-lg-labels");
+          const val = next.radius ?? null;
+          if (!sameRadiusSpec(val, o.radius)) {
+            o.radius = val;
+            record.cssRadii = null;
+            record.styleDirty = true;
+            if (record.measured) {
+              record.measured = false;
+              unmeasuredCount += 1;
+            }
+            shapesDirty = true;
+            changed = true;
           }
-          // Keep the native selection color until the first frame with glass labels arrives.
-          element.toggleAttribute(
-            "data-lg-ink",
-            o.labelsInGlass && (touchQuery.matches || o.steady),
-          );
-          capture?.invalidate(element);
         }
-        record.material = null;
-        record.shapes = null;
-        groupsDirty = true;
+        if ("smoothing" in next) {
+          const val = smoothingOf(next.smoothing);
+          if (val !== o.smoothing) {
+            o.smoothing = val;
+            shapesDirty = true;
+            changed = true;
+          }
+        }
+        if ("material" in next) {
+          const val = next.material ?? null;
+          if (val !== o.material) {
+            o.material = val;
+            materialDirty = true;
+            groupsDirty = true;
+            changed = true;
+          }
+        }
+        if ("tint" in next) {
+          const val = next.tint ?? null;
+          if (val !== o.tint) {
+            o.tint = val;
+            materialDirty = true;
+            groupsDirty = true;
+            changed = true;
+          }
+        }
+        if ("bleed" in next) {
+          const val = next.bleed ?? null;
+          if (val !== o.bleed) {
+            o.bleed = val;
+            materialDirty = true;
+            changed = true;
+          }
+        }
+        if ("overhang" in next) {
+          const val = next.overhang ?? 0;
+          if (val !== o.overhang) {
+            o.overhang = val;
+            materialDirty = true;
+            changed = true;
+          }
+        }
+        if ("overhangY" in next && next.overhangY !== o.overhangY) {
+          o.overhangY = next.overhangY;
+          materialDirty = true;
+          changed = true;
+        }
+        if ("lensHeight" in next) {
+          const val = next.lensHeight ?? 0;
+          if (val !== o.lensHeight) {
+            o.lensHeight = val;
+            motionDirty = true;
+            materialDirty = true;
+            changed = true;
+          }
+        }
+        if ("floating" in next) {
+          const val = next.floating ?? false;
+          if (val !== o.floating) {
+            o.floating = val;
+            materialDirty = true;
+            groupsDirty = true;
+            changed = true;
+          }
+        }
+        if ("appearance" in next) {
+          const val = next.appearance ?? null;
+          if (val !== o.appearance) {
+            o.appearance = val;
+            element.setAttribute("data-lg-appearance", lookOf(record));
+            materialDirty = true;
+            groupsDirty = true;
+            changed = true;
+          }
+        }
+        if ("body" in next) {
+          const val = next.body ?? true;
+          if (val !== o.body) {
+            o.body = val;
+            motionDirty = true;
+            shapesDirty = true;
+            groupsDirty = true;
+            changed = true;
+            element.toggleAttribute(
+              "data-lg-fallback",
+              o.body && (!!error || (record.enterFrom !== -1 && previewsFallback(element, true))),
+            );
+            capture?.invalidate(element);
+          }
+        }
+        if ("adaptive" in next) {
+          const val = next.adaptive ?? null;
+          if (val !== o.adaptive) {
+            o.adaptive = val;
+            materialDirty = true;
+            groupsDirty = true;
+            changed = true;
+          }
+        }
+        if ("shadowLift" in next) {
+          const val = next.shadowLift ?? 0;
+          if (val !== o.shadowLift) {
+            o.shadowLift = val;
+            changed = true;
+          }
+        }
+        if ("steady" in next) {
+          const val = next.steady ?? false;
+          if (val !== o.steady) {
+            o.steady = val;
+            changed = true;
+          }
+        }
+        if ("specular" in next) {
+          const val = next.specular ?? null;
+          if (val !== o.specular) {
+            o.specular = val;
+            syncLight();
+            changed = true;
+          }
+        }
+        if ("labelsInGlass" in next) {
+          const val = next.labelsInGlass ?? false;
+          if (val !== o.labelsInGlass) {
+            o.labelsInGlass = val;
+            record.labelsFrom = 0;
+            // On a folding bar, the last glass frame still contains the expanded icons.
+            // Wait for the first native frame before revealing their DOM counterparts.
+            if (!o.steady || o.labelsInGlass) {
+              record.labelsShown = false;
+              element.removeAttribute("data-lg-labels");
+            }
+            // Keep the native selection color until the first frame with glass labels arrives.
+            element.toggleAttribute(
+              "data-lg-ink",
+              o.labelsInGlass && (touchQuery.matches || o.steady),
+            );
+            capture?.invalidate(element);
+            changed = true;
+          }
+        }
+        if (!changed) return;
+        if (materialDirty) record.material = null;
+        if (shapesDirty) record.shapes = null;
         scene.requestFrame();
       },
       remove() {
         if (!surfaces.has(element)) return;
         surfaces.delete(element);
+        if (!record.measured) unmeasuredCount -= 1;
+        pendingPresent.delete(record);
         motionDirty = true;
         syncLight();
         recordsById.delete(id);
@@ -2385,6 +2898,8 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
       specular: null,
       sentMaterial: null,
       sentShapes: null,
+      steadyUpdate: null,
+      steadyPlace: null,
       lifted: surfaceOptions.liftable ?? false,
       adapt: {
         ...initialAdapt(surfaceOptions.appearance ?? appearance()),
@@ -2441,7 +2956,7 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
       host: "child",
       offset: { left: 0, top: 0 },
       style: null,
-      computedStyle: null,
+      computedStyle: computed,
       visibilityChecked: -1,
       placed: null,
       pendingGeometry: null,
@@ -2455,6 +2970,7 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
     };
 
     surfaces.set(element, record);
+    unmeasuredCount += 1;
     syncLight();
     recordsById.set(id, record);
     resizes?.observe(element, { box: "border-box" });
@@ -2502,8 +3018,8 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
     surfaceOf(element) {
       return element instanceof HTMLElement ? (surfaces.get(element)?.handle ?? null) : null;
     },
-    animate(callback, options) {
-      animations.set(callback, options?.movesLayout ?? true);
+    animate(callback, animateOptions) {
+      animations.set(callback, animateOptions?.movesLayout ?? true);
       scene.requestFrame();
       return () => {
         animations.delete(callback);
@@ -2530,7 +3046,7 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
       pacer.wake();
     },
     get layoutChanged() {
-      return measureAll || layoutMoving || activity.peek();
+      return measureAll || layoutMoving || (steppingMotion ? stepActivity : activity.peek());
     },
     frameOf(element) {
       const waiting = surfaces.get(element)?.pendingGeometry;
@@ -2554,26 +3070,51 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
       });
     },
     configure(next) {
-      if (next.material !== undefined) material = next.material;
-      if ("tintAmount" in next) tintAmount = next.tintAmount;
-      if (next.appearance !== undefined) appearanceOption = next.appearance;
-      if (next.telemetry !== undefined) telemetry.setEnabled(next.telemetry);
-      if (next.adaptive !== undefined) adaptiveOption = next.adaptive;
-      if (next.specular !== undefined) {
+      let materialChanged = false;
+      let appearanceChanged = false;
+      let visualChanged = false;
+      if (next.material !== undefined && next.material !== material) {
+        material = next.material;
+        materialChanged = true;
+        visualChanged = true;
+      }
+      if ("tintAmount" in next && next.tintAmount !== tintAmount) {
+        tintAmount = next.tintAmount;
+        materialChanged = true;
+        visualChanged = true;
+      }
+      if (next.appearance !== undefined && next.appearance !== appearanceOption) {
+        appearanceOption = next.appearance;
+        appearanceChanged = true;
+        materialChanged = true;
+        visualChanged = true;
+      }
+      if (next.telemetry !== undefined && next.telemetry !== telemetry.enabled)
+        telemetry.setEnabled(next.telemetry);
+      if (next.adaptive !== undefined && next.adaptive !== adaptiveOption) {
+        adaptiveOption = next.adaptive;
+        materialChanged = true;
+        visualChanged = true;
+      }
+      if (next.specular !== undefined && next.specular !== specularOption) {
         specularOption = next.specular;
         syncLight();
+        visualChanged = true;
       }
-      for (const record of surfaces.values()) {
-        record.material = null;
-        record.element.setAttribute("data-lg-appearance", lookOf(record));
+      if (materialChanged || appearanceChanged) {
+        for (const record of surfaces.values()) {
+          if (materialChanged) record.material = null;
+          if (appearanceChanged) record.element.setAttribute("data-lg-appearance", lookOf(record));
+        }
+        groupsDirty = true;
       }
-      groupsDirty = true;
-      if (next.backdrop !== backdropOption && "backdrop" in next) {
+      if ("backdrop" in next && next.backdrop !== backdropOption) {
         backdropOption = next.backdrop;
         // The backdrop travels with every patch, so the capture starts over with the new one.
         restartCaptureIfBackdropChanged(true);
+        visualChanged = true;
       }
-      scene.requestFrame();
+      if (visualChanged) scene.requestFrame();
     },
     createDragPad(element, handlers) {
       if (!gesture) return null;
@@ -2612,10 +3153,16 @@ export function createGlassScene(options: GlassSceneOptions = {}): GlassScene {
       samplers.clear();
       pendingSources.clear();
       backdropChain.length = 0;
+      rootComputedStyle = null;
       adaptGroups.clear();
       writes.length = 0;
+      resizeWrites.length = 0;
       frameOpacities.clear();
       frameAdapted.clear();
+      pendingPresent.clear();
+      heardSet.clear();
+      settledSet.clear();
+      unmeasuredCount = 0;
       recordsById.clear();
     },
   };

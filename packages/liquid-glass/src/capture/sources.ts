@@ -19,6 +19,7 @@ interface Binding {
   /** Bitmap size the capture wants, from the element's size on screen. */
   size: { width: number; height: number } | null;
   busy: boolean;
+  resume(): void;
   stop(): void;
 }
 
@@ -39,6 +40,7 @@ export class Sources {
     const binding = this.bindings.get(element);
     if (!binding) return null;
     if (size) binding.size = size;
+    binding.resume();
     return binding.resource;
   }
 
@@ -53,6 +55,7 @@ export class Sources {
       resource,
       size: null,
       busy: false,
+      resume: () => {},
       stop: () => {
         stopped = true;
         for (const cleanup of cleanups) cleanup();
@@ -114,12 +117,15 @@ export class Sources {
         const loop = () => {
           frame = 0;
           if (stopped || element.paused || element.ended) return;
+          if (resource.state === "ready" && resource.refs === 0) return;
           grab();
           frame = requestAnimationFrame(loop);
         };
         const start = () => {
-          if (!frame) frame = requestAnimationFrame(loop);
+          if (!stopped && !frame && !element.paused && !element.ended)
+            frame = requestAnimationFrame(loop);
         };
+        binding.resume = start;
         element.addEventListener("play", start);
         cleanups.push(() => {
           element.removeEventListener("play", start);
@@ -141,14 +147,19 @@ export class Sources {
       const loop = () => {
         frame = 0;
         if (stopped || !visible) return;
+        if (resource.state === "ready" && resource.refs === 0) return;
         grab();
         frame = requestAnimationFrame(loop);
+      };
+      binding.resume = () => {
+        if (!stopped && visible && !frame) frame = requestAnimationFrame(loop);
       };
       const observer =
         typeof IntersectionObserver !== "undefined"
           ? new IntersectionObserver((entries) => {
               visible = entries.some((entry) => entry.isIntersecting);
-              if (visible && !frame) frame = requestAnimationFrame(loop);
+              if (visible && !frame && (resource.state !== "ready" || resource.refs > 0))
+                frame = requestAnimationFrame(loop);
             })
           : null;
       observer?.observe(element);

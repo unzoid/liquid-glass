@@ -5,6 +5,7 @@ import {
   useEffect,
   useState,
   type CSSProperties,
+  type ReactElement,
   type ReactNode,
 } from "react";
 import { useControllable, useMergedRef, useIsomorphicLayoutEffect } from "./hooks";
@@ -72,10 +73,18 @@ export function GlassTabBar({
     return () => target.removeEventListener("scroll", update);
   }, [minimizeOnScroll, scrollTarget, setCompact]);
   const tabs = Children.toArray(children);
-  const items = tabs.filter((item) => isValidElement<GlassTabProps>(item));
-  const active =
-    items.find((item) => item.props.value === selected && !item.props.disabled) ??
-    items.find((item) => !item.props.disabled);
+  let matched: ReactElement<GlassTabProps> | undefined;
+  let firstEnabled: ReactElement<GlassTabProps> | undefined;
+  for (let i = 0; i < tabs.length; i += 1) {
+    const item = tabs[i];
+    if (!isValidElement<GlassTabProps>(item) || item.props.disabled) continue;
+    firstEnabled ??= item;
+    if (item.props.value === selected) {
+      matched = item;
+      break;
+    }
+  }
+  const active = matched ?? firstEnabled;
   const folded = compact && !!active;
   const { folding, fold } = useTabBarFold(host, folded, active?.props.value, COMPACT_WIDTH);
   // While the bar folds it keeps all of its tabs and its full width.

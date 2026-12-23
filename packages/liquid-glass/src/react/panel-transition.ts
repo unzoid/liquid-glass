@@ -33,13 +33,21 @@ export function growingCallout(
   const origin = { x: button.x + button.width / 2, y: button.y + button.height / 2 };
   const corner = Math.min(radius, panel.width / 2, panel.height / 2);
   const tip = arrow ? tipRect(panel, radius, button) : null;
-  return calloutShapes(panel, [corner, corner, corner, corner], tip).map((shape) => ({
-    ...shape,
-    rect: scaled(shape.rect, origin, scale),
-    radii: shape.radii.map((r) => r * scale) as unknown as Shape["radii"],
-    merge: shape.merge * scale,
-    alpha: clamp01(v * 2),
-  }));
+  const alpha = clamp01(v * 2);
+  const base = calloutShapes(panel, [corner, corner, corner, corner], tip);
+  const out: Shape[] = [];
+  for (let i = 0; i < base.length; i += 1) {
+    const shape = base[i]!;
+    const r = shape.radii;
+    out.push({
+      ...shape,
+      rect: scaled(shape.rect, origin, scale),
+      radii: [r[0] * scale, r[1] * scale, r[2] * scale, r[3] * scale],
+      merge: shape.merge * scale,
+      alpha,
+    });
+  }
+  return out;
 }
 
 /** Late enough that the glass is nearly there: the content does not move with it. */
@@ -86,6 +94,26 @@ export function usePanelTransition({
   const live = enabled && !replace && !!scene?.controllers && !scene.error;
   const release = useRef<(() => void) | null>(null);
   const follower = useRef<ReturnType<typeof createGlassFollower<number>> | null>(null);
+  const applied = useRef<{
+    clipOpacity: string | null;
+    clipPath: string | null;
+    innerOpacity: string | null;
+    nodeTransform: string | null;
+    nodeOpacity: string | null;
+  }>({
+    clipOpacity: null,
+    clipPath: null,
+    innerOpacity: null,
+    nodeTransform: null,
+    nodeOpacity: null,
+  });
+  useIsomorphicLayoutEffect(() => {
+    applied.current.clipOpacity = null;
+    applied.current.clipPath = null;
+    applied.current.innerOpacity = null;
+    applied.current.nodeTransform = null;
+    applied.current.nodeOpacity = null;
+  }, [enabled, open, replace, live]);
   useIsomorphicLayoutEffect(() => {
     const source = trigger.current;
     if (!source || !enabled || !replace) return;
@@ -142,13 +170,26 @@ export function usePanelTransition({
     }
     if (shown === undefined) return;
     const scale = grownBy(shown, SEED);
-    const body = growingCallout(shown, at, radius, false)[0]!.rect;
+    const ox = at.button.x + at.button.width / 2;
+    const oy = at.button.y + at.button.height / 2;
+    const bx = ox + (at.panel.x - ox) * scale;
+    const by = oy + (at.panel.y - oy) * scale;
+    const bw = at.panel.width * scale;
+    const bh = at.panel.height * scale;
     const { width, height } = at.panel;
-    clip.style.opacity = String(contentAlpha(shown));
-    clip.style.clipPath =
+    const nextClipOpacity = String(contentAlpha(shown));
+    const nextClipPath =
       open && shown >= 0.998
         ? ""
-        : `inset(${body.y}px ${width - body.x - body.width}px ${height - body.y - body.height}px ${body.x}px round ${radius * scale}px)`;
+        : `inset(${by}px ${width - bx - bw}px ${height - by - bh}px ${bx}px round ${radius * scale}px)`;
+    if (nextClipOpacity !== applied.current.clipOpacity) {
+      applied.current.clipOpacity = nextClipOpacity;
+      clip.style.opacity = nextClipOpacity;
+    }
+    if (nextClipPath !== applied.current.clipPath) {
+      applied.current.clipPath = nextClipPath;
+      clip.style.clipPath = nextClipPath;
+    }
   };
 
   useGlassTransition(
@@ -170,9 +211,23 @@ export function usePanelTransition({
         transform = `translate(${button.x * (1 - v)}px,${button.y * (1 - v)}px) scale(${sx},${sy})`;
       }
       const opacity = clamp01(v * (replace ? 5 : 2));
-      if (inner.current)
-        glideStyle(scene, inner.current, { opacity: String(clamp01((v - 0.3) * 2)) });
-      glideStyle(scene, node, { transform: v === 1 ? "" : transform, opacity: String(opacity) });
+      if (inner.current) {
+        const nextInnerOpacity = String(clamp01((v - 0.3) * 2));
+        if (nextInnerOpacity !== applied.current.innerOpacity) {
+          applied.current.innerOpacity = nextInnerOpacity;
+          glideStyle(scene, inner.current, { opacity: nextInnerOpacity });
+        }
+      }
+      const nextNodeTransform = v === 1 ? "" : transform;
+      const nextNodeOpacity = String(opacity);
+      if (
+        nextNodeTransform !== applied.current.nodeTransform ||
+        nextNodeOpacity !== applied.current.nodeOpacity
+      ) {
+        applied.current.nodeTransform = nextNodeTransform;
+        applied.current.nodeOpacity = nextNodeOpacity;
+        glideStyle(scene, node, { transform: nextNodeTransform, opacity: nextNodeOpacity });
+      }
       const source = trigger.current;
       if (replace && source) {
         const hide = opacity === 1;

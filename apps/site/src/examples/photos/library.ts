@@ -108,16 +108,32 @@ export const fullOf = (picture: number) => `/examples/full/${picture}.webp`;
 export const clockOf = (seconds: number) =>
   `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 
+const SHORT_MONTHS = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+] as const;
+
 const day = (date: Date, year = false) =>
-  date.toLocaleDateString("en-US", {
-    month: "short",
-    day: "numeric",
-    year: year ? "numeric" : undefined,
-  });
+  `${SHORT_MONTHS[date.getMonth()]} ${date.getDate()}${year ? `, ${date.getFullYear()}` : ""}`;
 
 /** "Dec 2 – 19, 2026", as the Library titles what is on screen. */
 export function rangeOf(from: Date, to: Date): string {
-  if (from.toDateString() === to.toDateString()) return day(to, true);
+  if (
+    from.getFullYear() === to.getFullYear() &&
+    from.getMonth() === to.getMonth() &&
+    from.getDate() === to.getDate()
+  )
+    return day(to, true);
   if (from.getFullYear() !== to.getFullYear()) return `${day(from, true)} – ${day(to, true)}`;
   if (from.getMonth() !== to.getMonth()) return `${day(from)} – ${day(to, true)}`;
   return `${day(from)} – ${to.getDate()}, ${to.getFullYear()}`;

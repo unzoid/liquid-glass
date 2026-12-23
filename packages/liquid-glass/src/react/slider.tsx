@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import type { ComponentPropsWithRef, CSSProperties, KeyboardEvent } from "react";
 import type { Appearance, MaterialKind } from "../protocol";
 // Pure value math with no imports: the thumb and fill are placed before the engine loads.
@@ -8,10 +8,12 @@ import { forecast, lookAhead } from "../scene/ios/forecast";
 import { placeThumb, sliderFill, thumbRoom, thumbTransform, useThumbStage } from "./thumb-stage";
 import {
   capturePointer,
+  containerBasis,
   fitFace,
   pointIn,
+  pointInBasis,
   prefersReducedMotion,
-  rectIn,
+  rectInBasis,
   useControllable,
   useDragPad,
   useGlassEngine,
@@ -20,6 +22,7 @@ import {
   useIsomorphicLayoutEffect,
   useMergedRef,
   useSurfaceMotion,
+  type ContainerBasis,
 } from "./hooks";
 
 export interface GlassSliderProps extends Omit<
@@ -149,6 +152,7 @@ export function GlassSlider({
     [engine],
   );
   const pointer = useRef<number | null>(null);
+  const pointerBasis = useRef<ContainerBasis | null>(null);
   const grab = useRef<{
     x: number;
     fraction: number;
@@ -174,13 +178,12 @@ export function GlassSlider({
   const railWidth = useRef(0);
 
   // At rest the thumb sleeps; input, layout and new props wake it.
-  const wake = useSurfaceMotion(
-    surface,
-    "thumb",
-    (now, dt, s) => {
+  const motionStep = useCallback(
+    (now: number, dt: number, s: { size: { width: number; height: number }; element: HTMLElement }) => {
       if (!machine || !engine || (fixed && !thumb)) return { shapes: [], moving: false };
       const width = railWidth.current || (fixed ? Math.max(0, s.size.width - thumbSize.width) : 0);
-      const target = valueFraction(latest.current, range) * width;
+      const shownFraction = valueFraction(latest.current, range);
+      const target = shownFraction * width;
       const frame = machine.advance(dt, now, target, excess.current, thumbSize, width);
       // The machine follows the finger while pressed and springs to the value on release.
       const position =
@@ -188,7 +191,7 @@ export function GlassSlider({
           ? Math.max(0, Math.min(1, frame.position / width))
           : null;
       if (fixed && scene && thumb) {
-        const progress = position ?? fraction;
+        const progress = position ?? shownFraction;
         const dir = direction.current;
         const half = thumbSize.width / 2;
         const length = width + thumbSize.width;
@@ -233,7 +236,10 @@ export function GlassSlider({
             { opacity: String(opacity) },
             ahead?.plan((f) => ({ opacity: String(1 - f.progress) })),
           );
-        applied.current = { position, face: opacity, pull: frame.pull, fill: fillTransform };
+        applied.current.position = position;
+        applied.current.face = opacity;
+        applied.current.pull = frame.pull;
+        applied.current.fill = fillTransform;
         const base = dir === 1 ? 0 : width;
         const travel = travelAt(progress, frame.pull);
         const shapes = engine.thumbShapes(thumbSize, frame, false, "slider");
@@ -293,9 +299,12 @@ export function GlassSlider({
         fitFace(face.current, s.size, shapes);
       return { shapes, moving: frame.moving };
     },
-    "still",
-    { movesLayout: !fixed },
+    [machine, engine, fixed, thumb, thumbSize, range, scene, setThumbSize],
   );
+  const wake = useSurfaceMotion(surface, "thumb", motionStep, "still", { movesLayout: !fixed });
+  useIsomorphicLayoutEffect(() => {
+    wake();
+  }, [shown, wake]);
 
   useIsomorphicLayoutEffect(() => {
     const node = rail.current;
@@ -317,13 +326,14 @@ export function GlassSlider({
     setValue(next);
   };
 
-  const press = (x: number): boolean => {
+  const press = (x: number, basis?: ContainerBasis): boolean => {
     if (disabled || !root || !rail.current || !thumb || grab.current) return false;
-    const rect = rectIn(rail.current, root);
+    const rootBasis = basis ?? containerBasis(root);
+    const rect = rectInBasis(rail.current, rootBasis);
     if (rect.width <= 0) return false;
     const rtl = getComputedStyle(root).direction === "rtl";
     direction.current = rtl ? -1 : 1;
-    const bounds = rectIn(face.current ?? thumb, root);
+    const bounds = rectInBasis(face.current ?? thumb, rootBasis);
     const onThumb = Math.abs(x - bounds.x - bounds.width / 2) <= Math.max(24, bounds.width / 2);
     // Grabbing the edge of a thumb must not change its value. A press on
     // the bare track still seeks directly to the chosen value.
@@ -375,6 +385,7 @@ export function GlassSlider({
       if (projected !== null) change(valueAt(projected, 1, range));
     }
     pointer.current = null;
+    pointerBasis.current = null;
     grab.current = null;
     excess.current = 0;
     machine?.release(now);
@@ -460,15 +471,20 @@ export function GlassSlider({
           return;
         // Touches on iOS go to the 120 Hz pad laid over the slider.
         if (padded && event.pointerType === "touch") return;
-        if (!press(pointIn(event, root).x)) return;
+        const basis = containerBasis(root);
+        if (!press(pointInBasis(event, basis).x, basis)) return;
         pointer.current = event.pointerId;
+        pointerBasis.current = basis;
         capturePointer(root, event.pointerId);
         // Keep focus on the thumb, and no text selection while dragging.
         event.preventDefault();
       }}
       onPointerMove={(event) => {
         onPointerMove?.(event);
-        if (event.pointerId === pointer.current && root) drag(pointIn(event, root).x);
+        if (event.pointerId === pointer.current && root) {
+          const basis = pointerBasis.current;
+          drag(basis ? pointInBasis(event, basis).x : pointIn(event, root).x);
+        }
       }}
       onPointerUp={(event) => {
         onPointerUp?.(event);

@@ -50,8 +50,8 @@ export const isScripted = (animation: Animation): boolean =>
 
 export function createActivity(doc: Document, onChange: () => void): Activity {
   const running = new Map<Element, Set<string>>();
-  /** Animations of any kind that move a surface and were running at the last scan. */
-  const scanned = new Set<Animation>();
+  /** Animations of any kind that move a surface and were running at the last scan, mapped to their target. */
+  const scanned = new Map<Animation, Element>();
   /** All running non-CSS animations found at the last scan (shared with page capture). */
   let allRunningScripted: Animation[] = [];
   /** Whether each animation seen so far moves a surface (its target doesn't change). */
@@ -65,23 +65,24 @@ export function createActivity(doc: Document, onChange: () => void): Activity {
 
   const moves = (target: Element) =>
     !target.closest("[data-lg-ignore]") &&
-    (target.hasAttribute("data-lg-surface") || target.querySelector("[data-lg-surface]") !== null);
+    (target.hasAttribute("data-lg-surface") ||
+      (target.childElementCount !== 0 && target.querySelector("[data-lg-surface]") !== null));
 
-  const start = (target: EventTarget | null, name: string) => {
+  const start = (target: EventTarget | null, prefix: string, propName: string) => {
     if (!(target instanceof Element) || !moves(target)) return;
     let names = running.get(target);
     if (!names) {
       names = new Set();
       running.set(target, names);
     }
-    names.add(name);
+    names.add(prefix + propName);
     onChange();
   };
-  const stop = (target: EventTarget | null, name: string) => {
-    if (!(target instanceof Element)) return;
+  const stop = (target: EventTarget | null, prefix: string, propName: string) => {
+    if (running.size === 0 || !(target instanceof Element)) return;
     const names = running.get(target);
     if (!names) return;
-    names.delete(name);
+    names.delete(prefix + propName);
     if (names.size === 0) running.delete(target);
     // One more frame at the final place.
     onChange();
@@ -100,17 +101,16 @@ export function createActivity(doc: Document, onChange: () => void): Activity {
       for (const element of running.keys()) if (!element.isConnected) running.delete(element);
     }
     if (scanned.size > 0) {
-      // Paused ones and ones whose element left the page stop counting.
-      for (const animation of scanned) {
-        const target = animation.effect instanceof KeyframeEffect ? animation.effect.target : null;
-        if (animation.playState !== "running" || !target?.isConnected) scanned.delete(animation);
+      // Check `isConnected` before `playState` so disconnected targets never trigger a style flush.
+      for (const [animation, target] of scanned) {
+        if (!target.isConnected || animation.playState !== "running") scanned.delete(animation);
       }
     }
     return running.size > 0 || scanned.size > 0;
   };
 
   /** Look for animations that move surfaces. Returns whether a new one was found. */
-  const scan = (): boolean => {
+  const scan = (pruneScanned = true): boolean => {
     scannedAt = performance.now();
     dirtyScan = false;
     allRunningScripted = [];
@@ -123,9 +123,12 @@ export function createActivity(doc: Document, onChange: () => void): Activity {
       if (animation.playState !== "running" || animation.id === panelAnimationId) continue;
       if (isScripted(animation)) allRunningScripted.push(animation);
       if (scanned.has(animation)) continue;
+      const target =
+        typeof KeyframeEffect !== "undefined" && animation.effect instanceof KeyframeEffect
+          ? animation.effect.target
+          : null;
       let moving = seen.get(animation);
       if (moving === undefined) {
-        const target = animation.effect instanceof KeyframeEffect ? animation.effect.target : null;
         moving = target !== null && moves(target);
         seen.set(animation, moving);
         if (moving) {
@@ -135,30 +138,31 @@ export function createActivity(doc: Document, onChange: () => void): Activity {
           animation.addEventListener("remove", done, { signal: abort.signal });
         }
       }
-      if (!moving) continue;
-      scanned.add(animation);
+      if (!moving || !target) continue;
+      scanned.set(animation, target);
       found = true;
     }
-    // Paused ones and ones whose element left the page stop counting.
-    for (const animation of scanned) {
-      const target = animation.effect instanceof KeyframeEffect ? animation.effect.target : null;
-      if (animation.playState !== "running" || !target?.isConnected) scanned.delete(animation);
+    if (pruneScanned && scanned.size > 0) {
+      // Paused ones and ones whose element left the page stop counting.
+      for (const [animation, target] of scanned) {
+        if (!target.isConnected || animation.playState !== "running") scanned.delete(animation);
+      }
     }
     return found;
   };
 
   const check = (idle: boolean): boolean => {
     const cadence = idle && !dirtyScan ? IDLE_SCAN_MS : SCAN_EVERY_MS;
-    if (dirtyScan || performance.now() - scannedAt >= cadence) scan();
+    if (dirtyScan || performance.now() - scannedAt >= cadence) scan(false);
     return prune();
   };
 
-  doc.addEventListener("transitionrun", (e) => start(e.target, `t:${e.propertyName}`), options);
-  doc.addEventListener("transitionend", (e) => stop(e.target, `t:${e.propertyName}`), options);
-  doc.addEventListener("transitioncancel", (e) => stop(e.target, `t:${e.propertyName}`), options);
-  doc.addEventListener("animationstart", (e) => start(e.target, `a:${e.animationName}`), options);
-  doc.addEventListener("animationend", (e) => stop(e.target, `a:${e.animationName}`), options);
-  doc.addEventListener("animationcancel", (e) => stop(e.target, `a:${e.animationName}`), options);
+  doc.addEventListener("transitionrun", (e) => start(e.target, "t:", e.propertyName), options);
+  doc.addEventListener("transitionend", (e) => stop(e.target, "t:", e.propertyName), options);
+  doc.addEventListener("transitioncancel", (e) => stop(e.target, "t:", e.propertyName), options);
+  doc.addEventListener("animationstart", (e) => start(e.target, "a:", e.animationName), options);
+  doc.addEventListener("animationend", (e) => stop(e.target, "a:", e.animationName), options);
+  doc.addEventListener("animationcancel", (e) => stop(e.target, "a:", e.animationName), options);
 
   // Input is what starts script animations while nothing else moves: look once, the frame after.
   const onInput = () => {

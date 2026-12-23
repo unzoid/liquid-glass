@@ -1,6 +1,6 @@
 import type { Atlas, Placement } from "./atlas";
 import type { Clip, DisplayListPatch, Item, Rect, Rgba, Scroller, SurfacePlace } from "../protocol";
-import { type Box, EMPTY, expand, fromRect, intersect, isEmpty, union } from "./rect";
+import { type Box, EMPTY, fromRect, isEmpty, union } from "./rect";
 
 /** How many page changes are remembered by place; older ones count as touching everything. */
 const DAMAGE_LIMIT = 256;
@@ -302,7 +302,9 @@ export class DisplayList {
         const shadow = item.shadows[s];
         if (shadow && shadow.color[3] > 0) count += 1;
       }
-      const bordered = item.border.some((width) => width > 0) && item.borderColor[3] > 0;
+      const b = item.border;
+      const bordered =
+        (b[0] > 0 || b[1] > 0 || b[2] > 0 || b[3] > 0) && item.borderColor[3] > 0;
       const drawBox = item.fill[3] > 0 || bordered;
       if (drawBox) count += 1;
       if (count !== slot.count) return false;
@@ -442,29 +444,32 @@ export class DisplayList {
     }
     const own = this.ownOffsets;
     const out = this.offsets;
-    const done = this.resolved;
     for (let index = 0; index + 2 < scroll.length; index += 3) {
       const at = this.scrollerIndex.get(scroll[index] ?? -1);
       if (at === undefined) continue;
       own[at * 2] = -(scroll[index + 1] ?? 0);
       own[at * 2 + 1] = -(scroll[index + 2] ?? 0);
     }
-    const resolve = (index: number, guard: number): void => {
-      if (done[index]) return;
-      const parent = this.scrollerParent[index] ?? -1;
-      let upX = 0;
-      let upY = 0;
-      if (parent >= 0 && parent !== index && guard < 64) {
-        resolve(parent, guard + 1);
-        upX = out[parent * 4] ?? 0;
-        upY = out[parent * 4 + 1] ?? 0;
-      }
-      out[index * 4] = (own[index * 2] ?? 0) + upX;
-      out[index * 4 + 1] = (own[index * 2 + 1] ?? 0) + upY;
-      done[index] = 1;
-    };
-    for (let index = 0; index < count; index += 1) resolve(index, 0);
+    for (let index = 0; index < count; index += 1) this.resolveScroller(index, 0);
     return out;
+  }
+
+  private resolveScroller(index: number, guard: number): void {
+    const done = this.resolved;
+    if (done[index]) return;
+    const parent = this.scrollerParent[index] ?? -1;
+    let upX = 0;
+    let upY = 0;
+    const out = this.offsets;
+    if (parent >= 0 && parent !== index && guard < 64) {
+      this.resolveScroller(parent, guard + 1);
+      upX = out[parent * 4] ?? 0;
+      upY = out[parent * 4 + 1] ?? 0;
+    }
+    const own = this.ownOffsets;
+    out[index * 4] = (own[index * 2] ?? 0) + upX;
+    out[index * 4 + 1] = (own[index * 2 + 1] ?? 0) + upY;
+    done[index] = 1;
   }
 
   /**
@@ -517,6 +522,11 @@ export class DisplayList {
     return this.scrollerIds[index] ?? 0;
   }
 
+  private readonly nearBuf: [number, number, number, number] = [0, 0, 0, 0];
+  private readonly allBuf: [number, number, number, number] = [0, 0, 0, 0];
+  private readonly compareScroller = (one: number, other: number): number =>
+    (this.scrollerIds[one] ?? 0) - (this.scrollerIds[other] ?? 0);
+
   /**
    * What moves the page's picture inside `read` (screen CSS px, inside `view`): the scrollers of
    * the items there and of the clips around them, unless the items only fill it with a color (a
@@ -530,16 +540,55 @@ export class DisplayList {
     this.ensureTables();
     if (this.pageGroupsAt !== this.pageVersion) this.buildPageGroups();
     // As far as the painter may grow an item (see `pageStamp`).
-    const near = expand(read, 32);
+    const near = this.nearBuf;
+    near[0] = read[0] - 32;
+    near[1] = read[1] - 32;
+    near[2] = read[2] + 32;
+    near[3] = read[3] + 32;
     // Clear of an edge's anti-aliasing and of what sampling next to the read picks up.
-    const all = intersect(expand(read, 2), view);
-    for (const group of this.pageGroups) {
+    const all = this.allBuf;
+    const al = Math.max(read[0] - 2, view[0]);
+    const at = Math.max(read[1] - 2, view[1]);
+    const ar = Math.min(read[2] + 2, view[2]);
+    const ab = Math.min(read[3] + 2, view[3]);
+    if (ar > al && ab > at) {
+      all[0] = al;
+      all[1] = at;
+      all[2] = ar;
+      all[3] = ab;
+    } else {
+      all[0] = 0;
+      all[1] = 0;
+      all[2] = 0;
+      all[3] = 0;
+    }
+    const groups = this.pageGroups;
+    for (let g = 0; g < groups.length; g += 1) {
+      const group = groups[g]!;
       if (!meets(group.bounds, offsets, group.scroller, near)) continue;
-      if (!group.clips.every((clip) => meets(clip.rect, offsets, clip.scroller, near))) continue;
-      const open = group.clips.every((clip) => holds(clip.even, offsets, clip.scroller, all));
+      const clips = group.clips;
+      let clipHits = true;
+      for (let c = 0; c < clips.length; c += 1) {
+        const clip = clips[c]!;
+        if (!meets(clip.rect, offsets, clip.scroller, near)) {
+          clipHits = false;
+          break;
+        }
+      }
+      if (!clipHits) continue;
+      let open = true;
+      for (let c = 0; c < clips.length; c += 1) {
+        const clip = clips[c]!;
+        if (!holds(clip.even, offsets, clip.scroller, all)) {
+          open = false;
+          break;
+        }
+      }
       const before = flat.length;
       let moves = false;
-      for (const item of group.items) {
+      const items = group.items;
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i]!;
         if (!meets(item.box, offsets, group.scroller, near)) continue;
         if (!open || !holds(item.even, offsets, group.scroller, all)) {
           moves = true;
@@ -549,12 +598,14 @@ export class DisplayList {
       }
       if (!moves) continue;
       flat.length = before;
-      for (const scroller of group.scrollers)
+      const groupScrollers = group.scrollers;
+      for (let s = 0; s < groupScrollers.length; s += 1) {
+        const scroller = groupScrollers[s]!;
         if (!scrollers.includes(scroller)) scrollers.push(scroller);
+      }
     }
-    if (scrollers.length > 1)
-      scrollers.sort((one, other) => this.scrollerId(one) - this.scrollerId(other));
-    if (flat.length > 1) flat.sort((one, other) => one - other);
+    if (scrollers.length > 1) scrollers.sort(this.compareScroller);
+    if (flat.length > 1) flat.sort(compareAsc);
     return this.movers;
   }
 
@@ -833,7 +884,9 @@ export class DisplayList {
           this.writeShadow(data, cursor, item, s);
           cursor += 1;
         }
-        const bordered = item.border.some((width) => width > 0) && item.borderColor[3] > 0;
+        const b = item.border;
+        const bordered =
+          (b[0] > 0 || b[1] > 0 || b[2] > 0 || b[3] > 0) && item.borderColor[3] > 0;
         if (item.fill[3] > 0 || bordered) {
           this.writeBox(data, cursor, item);
           cursor += 1;
@@ -933,6 +986,10 @@ export class DisplayList {
 }
 
 const NONE: readonly number[] = [];
+
+function compareAsc(one: number, other: number): number {
+  return one - other;
+}
 
 /** Where an item paints, in capture coordinates: a box's shadows paint outside it. */
 function paintedBox(item: Item): Box {

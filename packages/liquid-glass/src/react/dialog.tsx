@@ -339,13 +339,18 @@ export interface GlassDialogPopupProps extends Omit<ComponentPropsWithRef<"div">
 
 /** The floating Liquid Glass dialog panel and backdrop. */
 export function GlassDialogPopup({ container, ...props }: GlassDialogPopupProps) {
+  const dialog = useDialog("GlassDialogPopup");
   const scene = useContext(SceneContext);
+  const [shown, setShown] = useState(dialog.open);
+  if (dialog.open && !shown) setShown(true);
+  const exit = useCallback(() => setShown(false), []);
+  if (!shown) return null;
   const target =
     container ?? scene?.root ?? (typeof document === "undefined" ? null : document.body);
   if (!target) return null;
   return createPortal(
     <GroupContext value={null}>
-      <DialogPanel {...props} />
+      <DialogPanel {...props} onExited={exit} />
     </GroupContext>,
     target,
   );
@@ -362,15 +367,15 @@ function DialogPanel({
   backdrop = true,
   contained = false,
   autoFocus = true,
+  onExited,
   style,
   children,
   onKeyDown,
   ref,
   ...props
-}: Omit<GlassDialogPopupProps, "container">) {
+}: Omit<GlassDialogPopupProps, "container"> & { onExited: () => void }) {
   const dialog = useDialog("GlassDialogPopup");
   const scene = useGlassScene();
-  const [shown, setShown] = useState(dialog.open);
   const popup = useRef<HTMLDivElement | null>(null);
   const content = useRef<HTMLDivElement | null>(null);
   const scrim = useRef<HTMLDivElement | null>(null);
@@ -378,7 +383,21 @@ function DialogPanel({
   const returnFocusTo = useRef<HTMLElement | null>(null);
   const wasOpen = useRef(false);
 
-  if (dialog.open && !shown) setShown(true);
+  const restoreFocus = useCallback(() => {
+    if (!wasOpen.current) return;
+    wasOpen.current = false;
+    const node = popup.current;
+    const active = document.activeElement;
+    const inside = !node || (active instanceof Node && node.contains(active));
+    const lost = active === document.body || active === null;
+    if (inside || lost) {
+      const target =
+        (dialog.trigger.current?.isConnected ? dialog.trigger.current : null) ??
+        (returnFocusTo.current?.isConnected ? returnFocusTo.current : null);
+      target?.focus({ preventScroll: true });
+    }
+    returnFocusTo.current = null;
+  }, [dialog.trigger]);
 
   const { ref: surfaceRef, surface } = useGlassSurface({
     body: true,
@@ -397,7 +416,6 @@ function DialogPanel({
 
   // Spring entrance and exit, locked to the scene's animation clock so glass and labels stay in step.
   useIsomorphicLayoutEffect(() => {
-    if (!shown) return;
     const node = popup.current;
     const inner = content.current;
     if (!node || !inner) return;
@@ -414,6 +432,14 @@ function DialogPanel({
     const live = useGlassBody && !sheet && !instant && !!scene?.controllers;
     const release = live ? holdControls(scene, node) : () => {};
 
+    let lastScrimOpacity: string | null = null;
+    let lastContentTransform: string | null = null;
+    let lastContentOpacity: string | null = null;
+    let lastNodeTransform: string | null = null;
+    let lastNodeOpacity: string | null = null;
+    let clearedNodeGlide = false;
+    let clearedInnerGlide = false;
+
     const apply = () => {
       const s = sheet ? 1 : Math.max(0.01, state.scale.value);
       const dy = state.shift.value;
@@ -421,9 +447,17 @@ function DialogPanel({
       const scrimAlpha = clamp01(state.scrim.value);
       const blur = sheet && opening ? 3.2 * (1 - a) : 0;
 
-      if (scrim.current) glideStyle(scene, scrim.current, { opacity: String(scrimAlpha) });
+      if (scrim.current) {
+        const nextScrim = String(scrimAlpha);
+        if (nextScrim !== lastScrimOpacity) {
+          lastScrimOpacity = nextScrim;
+          glideStyle(scene, scrim.current, { opacity: nextScrim });
+        }
+      }
 
       const still = opening && Math.abs(s - 1) < 0.0005 && Math.abs(dy) < 0.05 && a >= 0.998;
+      const nextTransform = still ? "" : `translate3d(0,${dy.toFixed(2)}px,0) scale(${s.toFixed(4)})`;
+      const nextOpacity = a >= 0.998 ? "" : String(a);
 
       if (useGlassBody && !sheet) {
         if (still) {
@@ -440,23 +474,31 @@ function DialogPanel({
             "dialog",
           );
         }
-        glideStyle(scene, node, null);
+        if (!clearedNodeGlide) {
+          clearedNodeGlide = true;
+          glideStyle(scene, node, null);
+        }
         if (node.style.transform) node.style.transform = "";
         if (node.style.opacity) node.style.opacity = "";
         // The content follows the body the worker draws.
-        glideStyle(scene, inner, {
-          transform:
-            still || live ? "" : `translate3d(0,${dy.toFixed(2)}px,0) scale(${s.toFixed(4)})`,
-          opacity: a >= 0.998 ? "" : String(a),
-        });
+        const innerTransform = live ? "" : nextTransform;
+        if (innerTransform !== lastContentTransform || nextOpacity !== lastContentOpacity) {
+          lastContentTransform = innerTransform;
+          lastContentOpacity = nextOpacity;
+          glideStyle(scene, inner, { transform: innerTransform, opacity: nextOpacity });
+        }
         setFilter(inner, contentBlur(blur, a));
       } else {
         // A sheet travels beyond the canvas, so move the whole surface as in CSS fallback.
-        glideStyle(scene, node, {
-          transform: still ? "" : `translate3d(0,${dy.toFixed(2)}px,0) scale(${s.toFixed(4)})`,
-          opacity: a >= 0.998 ? "" : String(a),
-        });
-        glideStyle(scene, inner, null);
+        if (nextTransform !== lastNodeTransform || nextOpacity !== lastNodeOpacity) {
+          lastNodeTransform = nextTransform;
+          lastNodeOpacity = nextOpacity;
+          glideStyle(scene, node, { transform: nextTransform, opacity: nextOpacity });
+        }
+        if (!clearedInnerGlide) {
+          clearedInnerGlide = true;
+          glideStyle(scene, inner, null);
+        }
         if (inner.style.transform) inner.style.transform = "";
         if (inner.style.opacity) inner.style.opacity = "";
         setFilter(inner, contentBlur(blur, a));
@@ -479,7 +521,8 @@ function DialogPanel({
         return;
       }
       motionRef.current = null;
-      setShown(false);
+      restoreFocus();
+      onExited();
     };
 
     if (sheet && !instant && scene?.controllers && !scene.error && scrim.current) {
@@ -536,7 +579,7 @@ function DialogPanel({
       stop();
       release();
     };
-  }, [dialog.open, shown, scene, surface, radius, placement]);
+  }, [dialog.open, scene, surface, radius, placement, restoreFocus, onExited]);
 
   // Focus entry and restore.
   useEffect(() => {
@@ -551,20 +594,9 @@ function DialogPanel({
         first.focus({ preventScroll: true });
       }
     } else if (!dialog.open && wasOpen.current) {
-      wasOpen.current = false;
-      const node = popup.current;
-      const active = document.activeElement;
-      const inside = !node || (active instanceof Node && node.contains(active));
-      const lost = active === document.body || active === null;
-      if (inside || lost) {
-        const target =
-          (dialog.trigger.current?.isConnected ? dialog.trigger.current : null) ??
-          (returnFocusTo.current?.isConnected ? returnFocusTo.current : null);
-        target?.focus({ preventScroll: true });
-      }
-      returnFocusTo.current = null;
+      restoreFocus();
     }
-  }, [dialog.open, dialog.trigger, autoFocus]);
+  }, [dialog.open, autoFocus, restoreFocus]);
 
   // Escape closes the dialog (bubbling listener, so an open nested Select or Menu handles Escape first).
   useEffect(() => {
@@ -577,8 +609,6 @@ function DialogPanel({
     document.addEventListener("keydown", onDocKeyDown);
     return () => document.removeEventListener("keydown", onDocKeyDown);
   }, [dialog]);
-
-  if (!shown) return null;
 
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     const node = popup.current;

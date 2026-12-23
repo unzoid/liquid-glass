@@ -158,6 +158,7 @@ export function createPacer(options: PacerOptions): Pacer {
       if (frame) cancelAnimationFrame(frame);
       frame = 0;
       running = false;
+      options.park();
     }
   };
   document.addEventListener("visibilitychange", onVisibility);

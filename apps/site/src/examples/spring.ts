@@ -97,9 +97,15 @@ export function createStage<K extends string>(
   const show = (values: Numbers<K>) => {
     for (const [element, look] of pose(values)) {
       if (!element) continue;
-      if (look.transform !== undefined) element.style.transform = look.transform;
-      if (look.opacity !== undefined) element.style.opacity = String(look.opacity);
-      if (look.visibility !== undefined) element.style.visibility = look.visibility;
+      const { style } = element;
+      if (look.transform !== undefined && style.transform !== look.transform)
+        style.transform = look.transform;
+      if (look.opacity !== undefined) {
+        const nextOpacity = String(look.opacity);
+        if (style.opacity !== nextOpacity) style.opacity = nextOpacity;
+      }
+      if (look.visibility !== undefined && style.visibility !== look.visibility)
+        style.visibility = look.visibility;
     }
   };
   const cancel = () => {
@@ -112,17 +118,13 @@ export function createStage<K extends string>(
   };
   /** Take every spring as it is now for its new start, so any of them can be changed. */
   const rebase = () => {
+    if (!springs.size) return;
     const seconds = elapsed();
     if (seconds > 0)
       for (const [key, spring] of springs) {
         const [from, speed] = offsetAt(spring.spec, seconds, spring.from, spring.speed);
         springs.set(key, { ...spring, from, speed });
       }
-  };
-  const settled = ({ spec, from, speed }: Spring, seconds: number) => {
-    const small = Math.max(0.0005, Math.abs(from) * 0.001);
-    const [offset, pace] = offsetAt(spec, seconds, from, speed);
-    return Math.abs(offset) < small && Math.abs(pace) < small * 20;
   };
   const finish = () => {
     for (const [key, spring] of springs) rest[key] = spring.target;
@@ -141,37 +143,101 @@ export function createStage<K extends string>(
       show(rest);
       return;
     }
-    const tracks = new Map<HTMLElement, { frames: Keyframe[]; seen: boolean }>();
+    const active = Array.from(springs, ([key, { spec, target, from, speed }]) => {
+      const omega = (2 * Math.PI) / spec.response;
+      const damped = spec.damping < 1;
+      const wd = damped ? omega * Math.sqrt(1 - spec.damping * spec.damping) : 0;
+      const b = damped ? (speed + spec.damping * omega * from) / wd : speed + omega * from;
+      const small = Math.max(0.0005, Math.abs(from) * 0.001);
+      return {
+        key,
+        damping: spec.damping,
+        damped,
+        omega,
+        wd,
+        b,
+        target,
+        from,
+        small,
+        paceSmall: small * 20,
+      };
+    });
+    const tracks = new Map<
+      HTMLElement,
+      { frames: Keyframe[]; first: Keyframe | null; moved: boolean; seen: boolean }
+    >();
+    const values: Numbers<K> = { ...rest };
     let seconds = 0;
     for (let last = false; !last; seconds += STEP) {
-      last = seconds > LONGEST || [...springs.values()].every((one) => settled(one, seconds));
-      const values = at(seconds);
-      if (last) for (const [key, { target }] of springs) values[key] = target;
+      let allSettled = seconds > LONGEST;
+      if (!allSettled) {
+        allSettled = true;
+        for (let i = 0; i < active.length; i++) {
+          const s = active[i]!;
+          let offset: number;
+          let pace: number;
+          if (s.damped) {
+            const e = Math.exp(-s.damping * s.omega * seconds);
+            const cos = Math.cos(s.wd * seconds);
+            const sin = Math.sin(s.wd * seconds);
+            offset = e * (s.from * cos + s.b * sin);
+            pace =
+              e *
+              ((s.b * s.wd - s.damping * s.omega * s.from) * cos -
+                (s.from * s.wd + s.damping * s.omega * s.b) * sin);
+          } else {
+            const e = Math.exp(-s.omega * seconds);
+            const x = s.from + s.b * seconds;
+            offset = x * e;
+            pace = (s.b - s.omega * x) * e;
+          }
+          values[s.key] = s.target + offset;
+          if (Math.abs(offset) >= s.small || Math.abs(pace) >= s.paceSmall) allSettled = false;
+        }
+      }
+      last = allSettled;
+      if (last) for (let i = 0; i < active.length; i++) values[active[i]!.key] = active[i]!.target;
       for (const [element, { visibility, ...look }] of pose(values)) {
         if (!element) continue;
         let track = tracks.get(element);
-        if (!track) tracks.set(element, (track = { frames: [], seen: false }));
+        if (!track) {
+          track = { frames: [], first: look, moved: false, seen: false };
+          tracks.set(element, track);
+        } else if (
+          !track.moved &&
+          (look.transform !== track.first!.transform || look.opacity !== track.first!.opacity)
+        ) {
+          track.moved = true;
+        }
         track.frames.push(look);
         track.seen ||= visibility !== "hidden";
       }
     }
     const old = playing;
     playing = [];
-    for (const [element, { frames, seen }] of tracks) {
+    for (const [element, { frames, first, moved, seen }] of tracks) {
+      const { style } = element;
       // Hidden only if it stays out of sight all the way.
-      if (seen) element.style.visibility = "visible";
-      const first = frames[0]!;
-      if (frames.every((f) => f.transform === first.transform && f.opacity === first.opacity)) {
+      if (seen && style.visibility !== "visible") style.visibility = "visible";
+      if (!moved && first) {
         // Nothing to play, but an older animation may still hold it elsewhere.
-        if (first.transform !== undefined) element.style.transform = String(first.transform);
-        if (first.opacity !== undefined) element.style.opacity = String(first.opacity);
+        if (first.transform !== undefined && style.transform !== String(first.transform))
+          style.transform = String(first.transform);
+        if (first.opacity !== undefined) {
+          const nextOpacity = String(first.opacity);
+          if (style.opacity !== nextOpacity) style.opacity = nextOpacity;
+        }
         continue;
       }
       // At rest it is where the motion ends; the animation covers that until then.
       const end = frames.at(-1)!;
       playing.push(element.animate(frames, { duration: (seconds - STEP) * 1000 }));
-      if (end.transform !== undefined) element.style.transform = String(end.transform);
-      if (end.opacity !== undefined) element.style.opacity = String(end.opacity);
+      if (end.transform !== undefined && style.transform !== String(end.transform))
+        style.transform = String(end.transform);
+      if (end.opacity !== undefined) {
+        const nextOpacity = String(end.opacity);
+        if (style.opacity !== nextOpacity) style.opacity = nextOpacity;
+      }
     }
     for (const animation of old) {
       animation.onfinish = null;

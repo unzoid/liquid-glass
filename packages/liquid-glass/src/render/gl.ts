@@ -304,6 +304,24 @@ export function deleteTarget(gl: GL, target: Target | null | undefined): void {
   gl.deleteFramebuffer(target.framebuffer);
 }
 
+const colorAttachments = new WeakMap<GL, readonly [number]>();
+
+/**
+ * Discard the currently bound FBO's color attachment so TBDR mobile GPUs (Apple Silicon, Adreno,
+ * Mali) skip loading stale DRAM contents into tile memory before overwriting them.
+ */
+export function invalidateColor(gl: GL): void {
+  if (typeof gl.invalidateFramebuffer !== "function") return;
+  let attachments = colorAttachments.get(gl);
+  if (!attachments) {
+    attachments = [gl.COLOR_ATTACHMENT0];
+    colorAttachments.set(gl, attachments);
+  }
+  gl.invalidateFramebuffer(gl.FRAMEBUFFER, attachments);
+}
+
+const unpackDefaultsSet = new WeakSet<GL>();
+
 export function setSampling(gl: GL, filter: number): void {
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
@@ -342,9 +360,13 @@ export class DataTexture {
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, this.width, height, 0, gl.RGBA, gl.FLOAT, null);
       setSampling(gl, gl.NEAREST);
     }
-    // These flags would otherwise rescale the table by its fourth component.
-    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    // These flags would otherwise rescale the table by its fourth component; nothing in the
+    // renderer ever enables them, so set them once per context.
+    if (!unpackDefaultsSet.has(gl)) {
+      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      unpackDefaultsSet.add(gl);
+    }
     if (rows === 1) {
       // Single-row tables (scroll offsets, small clip/owner tables) upload only their live texels.
       const width = Math.min(this.width, Math.max(1, texels));

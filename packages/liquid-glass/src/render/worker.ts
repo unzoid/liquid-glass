@@ -275,6 +275,24 @@ function reset(nextEpoch: number): void {
   renderer?.reset();
 }
 
+const EMPTY_TRANSFER: Transferable[] = [];
+const presentedEnvelope: {
+  type: "presented";
+  sequence: number;
+  at: number;
+  epoch: number;
+} = {
+  type: "presented",
+  sequence: 0,
+  at: 0,
+  epoch: 0,
+};
+
+function onFrameTimer(): void {
+  timer = undefined;
+  draw();
+}
+
 function schedule(): void {
   if (timer) return;
   const wait = lastDraw + MIN_GAP_MS - performance.now();
@@ -282,10 +300,7 @@ function schedule(): void {
     draw();
     return;
   }
-  timer = setTimeout(() => {
-    timer = undefined;
-    draw();
-  }, wait);
+  timer = setTimeout(onFrameTimer, wait);
 }
 
 function draw(): void {
@@ -293,10 +308,7 @@ function draw(): void {
   if (renderer && !renderer.lost && !renderer.ready) {
     // The GPU is behind: this frame waits for it, and gives way to any newer one meanwhile. It
     // costs hardly any throughput and is what keeps glass with the finger.
-    timer = setTimeout(() => {
-      timer = undefined;
-      draw();
-    }, BACKLOG_POLL_MS);
+    timer = setTimeout(onFrameTimer, BACKLOG_POLL_MS);
     return;
   }
   const frame = latest;
@@ -307,7 +319,7 @@ function draw(): void {
   let timings: Timings | null = null;
   if (renderer && !renderer.lost) {
     try {
-      timings = renderer.render(frame);
+      timings = renderer.render(frame, telemetry);
     } catch (error) {
       fail(messageOf(error));
     }
@@ -322,18 +334,24 @@ function draw(): void {
     }, timings.held);
   }
   const drawn = renderer?.takePictures() ?? [];
-  const message: WorkerMessage = {
-    type: "presented",
-    sequence: frame.sequence,
-    at: performance.timeOrigin + performance.now(),
-    ...(timings.redrawn && { redrawn: timings.redrawn }),
-    ...(drawn.length && { pictures: drawn }),
-    epoch,
-  };
-  scope.postMessage(
-    message,
-    drawn.map(({ bitmap }) => bitmap),
-  );
+  const at = performance.timeOrigin + performance.now();
+  if (!timings.redrawn && !drawn.length) {
+    presentedEnvelope.sequence = frame.sequence;
+    presentedEnvelope.at = at;
+    presentedEnvelope.epoch = epoch;
+    scope.postMessage(presentedEnvelope, EMPTY_TRANSFER);
+  } else {
+    const message: WorkerMessage = {
+      type: "presented",
+      sequence: frame.sequence,
+      at,
+      ...(timings.redrawn && { redrawn: timings.redrawn }),
+      ...(drawn.length && { pictures: drawn }),
+      epoch,
+    };
+    const transfer = drawn.length ? drawn.map(({ bitmap }) => bitmap) : EMPTY_TRANSFER;
+    scope.postMessage(message, transfer);
+  }
   if (!presentedOnce) {
     presentedOnce = true;
     scheduleWarm(WARM_AFTER_MS);

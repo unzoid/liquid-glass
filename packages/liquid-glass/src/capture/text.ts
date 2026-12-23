@@ -35,6 +35,29 @@ export interface TextStyle {
   readonly tabSize: number;
   /** Everything above in one string, for cache keys. */
   readonly key: string;
+  /** Font/shaping-only key (excludes color/shadows/decorations) for measure & canvas font reuse. */
+  readonly fontKey?: string;
+}
+
+function fontKeyOf(style: TextStyle): string {
+  return (
+    style.fontKey ??
+    `${style.font}|${style.letterSpacing}|${style.wordSpacing}|${style.stretch}|${style.caps}|${style.kerning}`
+  );
+}
+
+/** Count Unicode code points without allocating a spread array of characters. */
+export function codePointCount(text: string): number {
+  let count = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) i += 1;
+    }
+    count += 1;
+  }
+  return count;
 }
 
 const STRETCH: Record<string, string> = {
@@ -59,16 +82,19 @@ export function textStyleOf(
   if (!parsed || parsed[3] <= 0) return null;
   const size = px(style.fontSize);
   if (!(size > 0)) return null;
-  const fontStyle = style.fontStyle.startsWith("oblique") ? "oblique" : style.fontStyle;
+  const rawFontStyle = style.fontStyle;
+  const fontStyle = rawFontStyle.startsWith("oblique") ? "oblique" : rawFontStyle;
   const caps = style.fontVariantCaps || "normal";
+  const rawStretch = style.fontStretch;
   const stretch =
-    STRETCH[style.fontStretch] ??
-    (style.fontStretch.endsWith("%") ? "normal" : style.fontStretch || "normal");
+    STRETCH[rawStretch] ?? (rawStretch.endsWith("%") ? "normal" : rawStretch || "normal");
   const weight = style.fontWeight;
   const capsWord = caps === "small-caps" ? "small-caps " : "";
   const font = `${fontStyle} ${capsWord}${weight} ${size}px ${style.fontFamily}`;
-  const letterSpacing = style.letterSpacing === "normal" ? 0 : px(style.letterSpacing);
-  const wordSpacing = style.wordSpacing === "normal" ? 0 : px(style.wordSpacing);
+  const rawLetter = style.letterSpacing;
+  const letterSpacing = rawLetter === "normal" ? 0 : px(rawLetter);
+  const rawWord = style.wordSpacing;
+  const wordSpacing = rawWord === "normal" ? 0 : px(rawWord);
   const align = style.textAlign;
   const justify = align === "justify";
   const whiteSpace = style.whiteSpace;
@@ -77,24 +103,20 @@ export function textStyleOf(
   const kerning = style.fontKerning || "auto";
   const shadows = textShadowsOf(style.textShadow);
   const tabSize = Number.parseFloat(style.tabSize) || 8;
-  const decorationKey = decorations
-    .map(
-      (d) =>
-        `${d.underline ? "u" : ""}${d.overline ? "o" : ""}${d.lineThrough ? "s" : ""}${d.color}/${d.thickness}/${d.offset}`,
-    )
-    .join(";");
-  const key = [
-    font,
-    fill,
-    direction,
-    letterSpacing,
-    wordSpacing,
-    stretch,
-    caps,
-    kerning,
-    shadows.map((s) => s.join(" ")).join(","),
-    decorationKey,
-  ].join("|");
+  let decorationKey = "";
+  for (let i = 0; i < decorations.length; i += 1) {
+    const d = decorations[i]!;
+    if (i > 0) decorationKey += ";";
+    decorationKey += `${d.underline ? "u" : ""}${d.overline ? "o" : ""}${d.lineThrough ? "s" : ""}${d.color}/${d.thickness}/${d.offset}`;
+  }
+  let shadowKey = "";
+  for (let i = 0; i < shadows.length; i += 1) {
+    const s = shadows[i]!;
+    if (i > 0) shadowKey += ",";
+    shadowKey += `${s[0]} ${s[1]} ${s[2]} ${s[3]}`;
+  }
+  const fontKey = `${font}|${letterSpacing}|${wordSpacing}|${stretch}|${caps}|${kerning}`;
+  const key = `${font}|${fill}|${direction}|${letterSpacing}|${wordSpacing}|${stretch}|${caps}|${kerning}|${shadowKey}|${decorationKey}`;
   return {
     font,
     size,
@@ -113,6 +135,7 @@ export function textStyleOf(
     decorations,
     tabSize,
     key,
+    fontKey,
   };
 }
 
@@ -182,7 +205,10 @@ export function metricsOf(style: TextStyle): FontMetrics {
       xHeight: x.actualBoundingBoxAscent || style.size * 0.5,
     };
   }
-  if (metricsCache.size > 512) metricsCache.clear();
+  if (metricsCache.size >= 512) {
+    const oldest = metricsCache.keys().next().value;
+    if (oldest !== undefined) metricsCache.delete(oldest);
+  }
   metricsCache.set(style.font, metrics);
   return metrics;
 }
@@ -191,12 +217,14 @@ export function metricsOf(style: TextStyle): FontMetrics {
 export function measure(text: string, style: TextStyle): number {
   const context = measurer();
   if (!context) return text.length * style.size * 0.5;
-  if (measureFont !== style.key) {
+  const fk = fontKeyOf(style);
+  if (measureFont !== fk) {
     useFont(context, style);
-    measureFont = style.key;
+    measureFont = fk;
   }
   const width = context.measureText(text).width;
-  return spacing() ? width : width + style.letterSpacing * [...text].length;
+  if (spacing() || style.letterSpacing === 0) return width;
+  return width + style.letterSpacing * codePointCount(text);
 }
 
 /** Forget measurements after fonts load. */
@@ -240,10 +268,8 @@ export function linesOf(rects: DOMRectList): Line[] {
   return lines;
 }
 
-const SPACE = /\s/;
-
 /** Whether a UTF-16 code unit is white space as `\s` has it (all of it is in the BMP). */
-function isSpaceCode(c: number): boolean {
+export function isSpaceCode(c: number): boolean {
   return c <= 0x20
     ? c === 0x20 || (c >= 0x09 && c <= 0x0d)
     : c === 0xa0 ||
@@ -370,12 +396,36 @@ export function lineStarts(
   };
 
   const average = n / count;
-  const wanted = new Set<number>();
-  for (const k of needed) {
-    if (k > 0) wanted.add(k);
-    if (k + 1 < count) wanted.add(k + 1);
+  let sorted = true;
+  for (let i = 1; i < needed.length; i += 1) {
+    if (needed[i]! <= needed[i - 1]!) {
+      sorted = false;
+      break;
+    }
   }
-  const ordered = [...wanted].sort((a, b) => a - b);
+  let ordered: number[];
+  if (sorted) {
+    ordered = [];
+    let last = -1;
+    for (let i = 0; i < needed.length; i += 1) {
+      const k = needed[i]!;
+      if (k > 0 && k !== last) {
+        ordered.push(k);
+        last = k;
+      }
+      if (k + 1 < count && k + 1 !== last) {
+        ordered.push(k + 1);
+        last = k + 1;
+      }
+    }
+  } else {
+    const wanted = new Set<number>();
+    for (const k of needed) {
+      if (k > 0) wanted.add(k);
+      if (k + 1 < count) wanted.add(k + 1);
+    }
+    ordered = [...wanted].sort((a, b) => a - b);
+  }
   let from = 0;
   let previousLine = 0;
   for (const k of ordered) {
@@ -414,6 +464,23 @@ export function spaceRendered(range: Range, node: Text, offset: number): boolean
 
 const COLLAPSIBLE = /[\t\n\r\f ]+/g;
 
+/** Whether `text` contains tabs/newlines/form-feeds or runs of 2+ spaces that need collapsing. */
+function needsCollapse(text: string): boolean {
+  let prevSpace = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text.charCodeAt(i);
+    if (c === 0x20) {
+      if (prevSpace) return true;
+      prevSpace = true;
+    } else if (c === 0x09 || c === 0x0a || c === 0x0d || c === 0x0c) {
+      return true;
+    } else {
+      prevSpace = false;
+    }
+  }
+  return false;
+}
+
 /** The characters of one line as drawn: whitespace processed and text-transform applied. */
 export function lineText(
   raw: string,
@@ -425,13 +492,15 @@ export function lineText(
   const ws = style.whiteSpace;
   const preserve = ws === "pre" || ws === "pre-wrap" || ws === "break-spaces";
   if (preserve) {
-    text = text.replace(/\r?\n/g, "");
+    if (text.includes("\n") || text.includes("\r")) text = text.replace(/\r?\n/g, "");
     if (text.includes("\t")) text = expandTabs(text, style.tabSize);
   } else {
-    text = text.replace(COLLAPSIBLE, " ");
+    if (needsCollapse(text)) text = text.replace(COLLAPSIBLE, " ");
     if (!keepLeadingSpace && text.startsWith(" ")) text = text.slice(1);
   }
-  text = text.replace(/\s+$/u, "");
+  let end = text.length;
+  while (end > 0 && isSpaceCode(text.charCodeAt(end - 1))) end -= 1;
+  if (end < text.length) text = text.slice(0, end);
   if (text.includes("­")) {
     const hyphenated = !lastLine && text.endsWith("­");
     text = text.replaceAll("­", "") + (hyphenated ? "-" : "");
@@ -458,21 +527,47 @@ function expandTabs(text: string, tabSize: number): string {
 /** Cut text to fit `width` CSS px with a trailing ellipsis. */
 export function truncate(text: string, style: TextStyle, width: number): string {
   if (measure(text, style) <= width + 0.5) return text;
-  const points = [...text];
+  let hasSurrogate = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff) {
+      hasSurrogate = true;
+      break;
+    }
+  }
+  if (!hasSurrogate) {
+    let lo = 0;
+    let hi = text.length;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (measure(`${text.slice(0, mid)}…`, style) <= width + 0.5) lo = mid;
+      else hi = mid - 1;
+    }
+    // Like the browser, a space before the cut stays.
+    return `${text.slice(0, lo)}…`;
+  }
+  const ends: number[] = [0];
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) i += 1;
+    }
+    ends.push(i + 1);
+  }
   let lo = 0;
-  let hi = points.length;
+  let hi = ends.length - 1;
   while (lo < hi) {
     const mid = (lo + hi + 1) >> 1;
-    if (measure(`${points.slice(0, mid).join("")}…`, style) <= width + 0.5) lo = mid;
+    if (measure(`${text.slice(0, ends[mid])}…`, style) <= width + 0.5) lo = mid;
     else hi = mid - 1;
   }
-  // Like the browser, a space before the cut stays.
-  return `${points.slice(0, lo).join("")}…`;
+  return `${text.slice(0, ends[lo])}…`;
 }
 
 export const hasVisibleText = (data: string): boolean => {
   for (let index = 0; index < data.length; index += 1)
-    if (!SPACE.test(data[index] ?? "")) return true;
+    if (!isSpaceCode(data.charCodeAt(index))) return true;
   return false;
 };
 
@@ -608,13 +703,14 @@ function paintRun(
     context.clip();
   }
   context.setTransform(scale, 0, 0, scale, offsetX, offsetY);
-  if (clip || activeStyle !== style.key) {
+  const fk = fontKeyOf(style);
+  if (clip || activeStyle !== fk) {
     useFont(context, style);
     context.textBaseline = "alphabetic";
-    context.direction = style.direction;
     context.textAlign = "start";
-    activeStyle = style.key;
+    activeStyle = fk;
   }
+  context.direction = style.direction;
   context.fillStyle = style.color;
 
   const originX = layout.meta.left;
@@ -757,6 +853,9 @@ export function drawTextSheet(
 }
 
 function byStyleKey(a: SheetRun, b: SheetRun): number {
+  const af = fontKeyOf(a.run.style);
+  const bf = fontKeyOf(b.run.style);
+  if (af !== bf) return af < bf ? -1 : 1;
   const ak = a.run.style.key;
   const bk = b.run.style.key;
   return ak < bk ? -1 : ak > bk ? 1 : 0;

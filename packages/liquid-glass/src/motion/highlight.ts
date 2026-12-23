@@ -28,6 +28,19 @@ export interface HighlightMachine {
   advance(dt: number): HighlightFrame;
 }
 
+function lead(axis: Spring, size: number) {
+  const distance = axis.target - axis.value;
+  if (axis.velocity * distance <= 0) return 0;
+  return (
+    Math.sign(distance) *
+    Math.min(
+      Math.abs(distance),
+      Math.abs(axis.velocity) * config.leadSeconds,
+      size * config.maxLead,
+    )
+  );
+}
+
 export function createHighlightMachine(
   options: { reducedMotion?: () => boolean } = {},
 ): HighlightMachine {
@@ -36,17 +49,21 @@ export function createHighlightMachine(
   const width = createSpring();
   const height = createSpring();
   const alpha = createSpring(0);
-  const box: readonly Spring[] = [x, y, width, height];
   let key: unknown = undefined;
   let shown = false;
 
   const place = (r: Rect, slide: boolean) => {
-    const values = [r.x, r.y, r.width, r.height];
-    box.forEach((spring, i) => {
-      const value = values[i] ?? 0;
-      if (slide) springTo(spring, value, config.slide);
-      else springSet(spring, value);
-    });
+    if (slide) {
+      springTo(x, r.x, config.slide);
+      springTo(y, r.y, config.slide);
+      springTo(width, r.width, config.slide);
+      springTo(height, r.height, config.slide);
+    } else {
+      springSet(x, r.x);
+      springSet(y, r.y);
+      springSet(width, r.width);
+      springSet(height, r.height);
+    }
   };
 
   return {
@@ -81,23 +98,13 @@ export function createHighlightMachine(
       shown = true;
     },
     advance(dt) {
-      let moving = false;
-      for (const spring of box) moving = stepSpring(spring, dt) || moving;
+      let moving = stepSpring(x, dt);
+      moving = stepSpring(y, dt) || moving;
+      moving = stepSpring(width, dt) || moving;
+      moving = stepSpring(height, dt) || moving;
       moving = stepSpring(alpha, dt) || moving;
       // Let the leading edge arrive first. Bound the extension by the
       // remaining distance so a fast pass can't run off the surface.
-      const lead = (axis: Spring, size: number) => {
-        const distance = axis.target - axis.value;
-        if (axis.velocity * distance <= 0) return 0;
-        return (
-          Math.sign(distance) *
-          Math.min(
-            Math.abs(distance),
-            Math.abs(axis.velocity) * config.leadSeconds,
-            size * config.maxLead,
-          )
-        );
-      };
       const dx = lead(x, width.value);
       const dy = lead(y, height.value);
       return {

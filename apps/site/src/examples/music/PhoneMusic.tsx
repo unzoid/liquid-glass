@@ -57,15 +57,17 @@ import {
   ArtistTile,
   Cover,
   groundOf,
-  MusicContext,
+  MusicActionsContext,
+  MusicStateContext,
   ReleasePage,
   ReleaseTile,
   Shelf,
   TuneList,
-  useMusic,
+  useMusicActions,
+  useMusicState,
   warm,
 } from "./pages";
-import type { Music } from "./pages";
+import type { MusicActions, MusicState } from "./pages";
 import { Sheet } from "./Sheet";
 import type { Origin } from "./Sheet";
 import "./music.css";
@@ -115,6 +117,9 @@ const BEST: readonly Tune[] = ARTISTS.flatMap((artist) =>
     .filter((tune) => /20(25|26)$/.test(tune.note ?? ""))
     .slice(0, 1),
 );
+const NEWS_COLUMNS: readonly (readonly Tune[])[] = [0, 1, 2, 3]
+  .map((i) => BEST.slice(i * 4, i * 4 + 4))
+  .filter((c) => c.length);
 const SAVED = [
   "1842897453",
   "1787022393",
@@ -168,6 +173,11 @@ function usePlayer() {
 export default function PhoneMusic({ appearance }: ExampleAppProps) {
   const { next, ...player } = usePlayer();
   const [tab, setTab] = useState<Tab>("home");
+  const [visited, setVisited] = useState<{ new: boolean; library: boolean }>({
+    new: false,
+    library: false,
+  });
+  const [shownTab, setShownTab] = useState<Tab>("home");
   const [folded, setFolded] = useState(false);
   const [saved, setSaved] = useState<ReadonlySet<string>>(new Set(SAVED));
   const [notice, setNotice] = useState<string | null>(null);
@@ -184,6 +194,23 @@ export default function PhoneMusic({ appearance }: ExampleAppProps) {
     const id = window.setTimeout(() => setNotice(null), 2200);
     return () => window.clearTimeout(id);
   }, [notice]);
+
+  // Mount secondary tabs on first visit, giving the first frame to paint opacity: 0 before fading in.
+  useEffect(() => {
+    if (tab === "home" || visited[tab]) {
+      setShownTab(tab);
+      return;
+    }
+    setVisited((prev) => ({ ...prev, [tab]: true }));
+    let second = 0;
+    const first = requestAnimationFrame(() => {
+      second = requestAnimationFrame(() => setShownTab(tab));
+    });
+    return () => {
+      cancelAnimationFrame(first);
+      cancelAnimationFrame(second);
+    };
+  }, [tab, visited]);
 
   const open = useCallback((page: Page, from?: Element) => {
     const screen = root.current;
@@ -239,17 +266,36 @@ export default function PhoneMusic({ appearance }: ExampleAppProps) {
 
   /** Scrolling on folds the bars into one row, and scrolling back unfolds them. */
   const last = useRef({ el: null as Element | null, top: 0 });
+  const scrollRaf = useRef(0);
+  const scrollTarget = useRef<HTMLElement | null>(null);
   const onScroll = useCallback((event: UIEvent<HTMLElement>) => {
-    const el = event.currentTarget;
-    const end = el.scrollHeight - el.clientHeight;
-    const top = Math.min(end, Math.max(0, el.scrollTop));
-    if (last.current.el !== el) last.current = { el, top };
-    const by = top - last.current.top;
-    if (Math.abs(by) < 8) return;
-    last.current.top = top;
-    // An album opens with them folded: the first bit of scrolling leaves them so.
-    setFolded((was) => by > 0 && (was || top > 20));
+    scrollTarget.current = event.currentTarget;
+    if (scrollRaf.current) return;
+    scrollRaf.current = requestAnimationFrame(() => {
+      scrollRaf.current = 0;
+      const el = scrollTarget.current;
+      if (!el) return;
+      const rawTop = el.scrollTop;
+      if (last.current.el === el && Math.abs(rawTop - last.current.top) < 8) return;
+      const end = el.scrollHeight - el.clientHeight;
+      const top = Math.min(end, Math.max(0, rawTop));
+      if (last.current.el !== el) {
+        last.current = { el, top };
+        return;
+      }
+      const by = top - last.current.top;
+      if (Math.abs(by) < 8) return;
+      last.current.top = top;
+      // An album opens with them folded: the first bit of scrolling leaves them so.
+      setFolded((was) => by > 0 && (was || top > 20));
+    });
   }, []);
+  useEffect(
+    () => () => {
+      if (scrollRaf.current) cancelAnimationFrame(scrollRaf.current);
+    },
+    [],
+  );
 
   const save = useCallback((id: string) => {
     setSaved((before) => {
@@ -258,23 +304,25 @@ export default function PhoneMusic({ appearance }: ExampleAppProps) {
       return after;
     });
   }, []);
+  const share = useCallback(() => setNotice("Nothing leaves this demo"), []);
 
   const { current, playing, play, toggle, shuffle } = player;
-  const music = useMemo<Music>(
+  const musicActions = useMemo<MusicActions>(
     () => ({
-      current,
-      playing,
       play,
       toggle,
       shuffle,
-      share: () => setNotice("Nothing leaves this demo"),
-      saved,
+      share,
       save,
       openRelease,
       openArtist,
       onScroll,
     }),
-    [current, playing, play, toggle, shuffle, saved, save, openRelease, openArtist, onScroll],
+    [play, toggle, shuffle, share, save, openRelease, openArtist, onScroll],
+  );
+  const musicState = useMemo<MusicState>(
+    () => ({ current, playing, saved }),
+    [current, playing, saved],
   );
 
   const searchLayer = usePresence(searching, SEARCH_MS);
@@ -282,6 +330,7 @@ export default function PhoneMusic({ appearance }: ExampleAppProps) {
   const under = searching ? base : 0;
   /** The page in front, unless it is on its way out or the search lies over it. */
   const top = stack.slice(under).findLast((page) => !page.closing);
+  const topLayer = usePresence(top !== undefined, 260);
   const ground = top && groundFor(top);
   const look = ground?.look ?? appearance;
   const shown = useRef(top);
@@ -311,32 +360,35 @@ export default function PhoneMusic({ appearance }: ExampleAppProps) {
   };
 
   return (
-    <MusicContext value={music}>
-      <GlassScene
-        ref={root}
-        className="ph am"
-        appearance={look}
-        data-look={appearance}
-        data-glass={look}
-        style={SPRINGS}
-        onKeyDown={(event) => {
-          if (event.key !== "Escape" || event.defaultPrevented || !top) return;
-          event.preventDefault();
-          back();
-        }}
-      >
-        <div className="am-tabs" inert={covered || top !== undefined}>
-          <Home shown={tab === "home"} />
-          <News shown={tab === "new"} />
-          <Library shown={tab === "library"} onList={openList} />
-          <ProgressiveBlur
-            className="ph-edge ph-edge-short"
-            blur={14}
-            hold={45}
-            tint="rgb(var(--shade) / 0.7)"
-            shown={!top}
-          />
-        </div>
+    <MusicActionsContext value={musicActions}>
+      <MusicStateContext value={musicState}>
+        <GlassScene
+          ref={root}
+          className="ph am"
+          appearance={look}
+          data-look={appearance}
+          data-glass={look}
+          style={SPRINGS}
+          onKeyDown={(event) => {
+            if (event.key !== "Escape" || event.defaultPrevented || !top) return;
+            event.preventDefault();
+            back();
+          }}
+        >
+          <div className="am-tabs" inert={covered || top !== undefined}>
+            <Home shown={tab === "home" && shownTab === "home"} />
+            {(visited.new || tab === "new") && <News shown={tab === "new" && shownTab === "new"} />}
+            {(visited.library || tab === "library") && (
+              <Library shown={tab === "library" && shownTab === "library"} onList={openList} />
+            )}
+            <ProgressiveBlur
+              className="ph-edge ph-edge-short"
+              blur={14}
+              hold={45}
+              tint="rgb(var(--shade) / 0.7)"
+              shown={!top}
+            />
+          </div>
 
         {stack.map((page, i) => {
           const { color, look: tone } = groundFor(page) ?? { color: undefined, look: appearance };
@@ -376,12 +428,19 @@ export default function PhoneMusic({ appearance }: ExampleAppProps) {
           <Results query={query} />
         </PhoneSearch>
 
-        <div className="am-top" data-look={look} data-shown={top ? "" : undefined} inert={!top}>
-          <GlassButton className="ph-round44" radius="capsule" aria-label="Back" onClick={back}>
-            <BackGlyph size={24} />
-          </GlassButton>
-          <PageActions page={shown.current} />
-        </div>
+        {topLayer.mounted && (
+          <div
+            className="am-top"
+            data-look={look}
+            data-shown={topLayer.shown ? "" : undefined}
+            inert={!top}
+          >
+            <GlassButton className="ph-round44" radius="capsule" aria-label="Back" onClick={back}>
+              <BackGlyph size={24} />
+            </GlassButton>
+            <PageActions page={shown.current} />
+          </div>
+        )}
 
         <div
           className="ph-dock am-dock"
@@ -467,7 +526,8 @@ export default function PhoneMusic({ appearance }: ExampleAppProps) {
           </GlassSurface>
         )}
       </GlassScene>
-    </MusicContext>
+      </MusicStateContext>
+    </MusicActionsContext>
   );
 }
 
@@ -485,8 +545,9 @@ const groundFor = (page: Page) =>
       : undefined;
 
 /** Share and more, in one capsule. */
-function PageActions({ page }: { readonly page: Page | undefined }) {
-  const { saved, save, share, openArtist, shuffle } = useMusic();
+const PageActions = memo(function PageActions({ page }: { readonly page: Page | undefined }) {
+  const { save, share, openArtist, shuffle } = useMusicActions();
+  const { saved } = useMusicState();
   if (!page || page.kind === "list") return null;
   const release = page.kind === "release" ? page.release : null;
   const artist = page.kind === "artist" ? page.artist : artistOf(page.release.artistId);
@@ -541,10 +602,10 @@ function PageActions({ page }: { readonly page: Page | undefined }) {
       </GlassMenu>
     </GlassToolbar>
   );
-}
+});
 
 const Home = memo(function Home({ shown }: { readonly shown: boolean }) {
-  const { onScroll, openRelease } = useMusic();
+  const { onScroll, openRelease } = useMusicActions();
   return (
     <div
       className="ph-page am-root"
@@ -609,8 +670,7 @@ const Home = memo(function Home({ shown }: { readonly shown: boolean }) {
 });
 
 const News = memo(function News({ shown }: { readonly shown: boolean }) {
-  const { onScroll, openRelease } = useMusic();
-  const columns = [0, 1, 2, 3].map((i) => BEST.slice(i * 4, i * 4 + 4)).filter((c) => c.length);
+  const { onScroll, openRelease } = useMusicActions();
   return (
     <div
       className="ph-page am-root"
@@ -639,7 +699,7 @@ const News = memo(function News({ shown }: { readonly shown: boolean }) {
         ))}
       </div>
       <Shelf title="Best New Songs">
-        {columns.map((tunes) => (
+        {NEWS_COLUMNS.map((tunes) => (
           <TuneList key={tunes[0]!.id} tunes={tunes} />
         ))}
       </Shelf>
@@ -659,7 +719,8 @@ const Library = memo(function Library({
   readonly shown: boolean;
   readonly onList: (list: ListId) => void;
 }) {
-  const { onScroll, saved } = useMusic();
+  const { onScroll } = useMusicActions();
+  const { saved } = useMusicState();
   return (
     <div
       className="ph-page am-root"
@@ -689,9 +750,16 @@ const Library = memo(function Library({
   );
 });
 
-function SavedAlbums({ saved }: { readonly saved: ReadonlySet<string> }) {
+const SavedAlbums = memo(function SavedAlbums({ saved }: { readonly saved: ReadonlySet<string> }) {
   // The last one added comes first.
-  const releases = [...saved].flatMap((id) => RELEASES.filter((one) => one.id === id)).reverse();
+  const releases = useMemo(
+    () =>
+      [...saved]
+        .map((id) => releaseOf(id))
+        .filter((release): release is Release => release !== undefined)
+        .reverse(),
+    [saved],
+  );
   return releases.length ? (
     <div className="am-grid">
       {releases.map((release) => (
@@ -701,18 +769,32 @@ function SavedAlbums({ saved }: { readonly saved: ReadonlySet<string> }) {
   ) : (
     <p className="am-none">Albums you add to your library show up here.</p>
   );
-}
+});
 
 /** A page of the library, slid in from the right. */
 const ListPage = memo(function ListPage({ list }: { readonly list: ListId }) {
-  const { onScroll, saved, openArtist } = useMusic();
-  const releases = RELEASES.filter((release) => saved.has(release.id));
-  const artists = ARTISTS.filter(
-    (artist) => saved.has(artist.id) || releases.some((one) => one.artistId === artist.id),
-  ).toSorted((a, b) => a.name.localeCompare(b.name));
-  const tunes = releases
-    .flatMap(tunesOf)
-    .toSorted((a, b) => a.title.localeCompare(b.title, undefined, { ignorePunctuation: true }));
+  const { onScroll, openArtist } = useMusicActions();
+  const { saved } = useMusicState();
+  const { artists, tunes } = useMemo(() => {
+    const releases = RELEASES.filter((release) => saved.has(release.id));
+    const artistIds = new Set(releases.map((one) => one.artistId));
+    return {
+      artists:
+        list === "artists"
+          ? ARTISTS.filter((artist) => saved.has(artist.id) || artistIds.has(artist.id)).toSorted(
+              (a, b) => a.name.localeCompare(b.name),
+            )
+          : [],
+      tunes:
+        list === "songs"
+          ? releases
+              .flatMap(tunesOf)
+              .toSorted((a, b) =>
+                a.title.localeCompare(b.title, undefined, { ignorePunctuation: true }),
+              )
+          : [],
+    };
+  }, [list, saved]);
   return (
     <div className="am-scroll am-root am-root-list" onScroll={onScroll}>
       <h2>{LISTS.find((one) => one.id === list)!.label}</h2>

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import type { PointerEvent, ReactNode } from "react";
 import {
   DeleteGlyph,
@@ -39,7 +39,7 @@ interface KeyboardProps {
  * The iPhone's keyboard, measured from a real one. The page's own input keeps the focus and the
  * caret. A key counts when the finger lifts, and it can slide to another one first.
  */
-export function Keyboard({ empty, onKey, onSearch }: KeyboardProps) {
+export const Keyboard = memo(function Keyboard({ empty, onKey, onSearch }: KeyboardProps) {
   const board = useRef<HTMLDivElement>(null);
   const [layer, setLayer] = useState<Layer>("letters");
   const [shift, setShift] = useState<"auto" | "on" | "off" | "lock">("auto");
@@ -49,6 +49,9 @@ export function Keyboard({ empty, onKey, onSearch }: KeyboardProps) {
   );
   const held = useRef<string | null>(null);
   const timers = useRef({ shiftAt: 0, repeat: 0, linger: 0 });
+  const keyRects = useRef<
+    { key: HTMLElement; left: number; right: number; top: number; bottom: number; height: number }[] | null
+  >(null);
   const upper = shift === "lock" || shift === "on" || (shift === "auto" && empty);
 
   useEffect(() => {
@@ -59,11 +62,26 @@ export function Keyboard({ empty, onKey, onSearch }: KeyboardProps) {
     };
   }, []);
 
-  const keyAt = (event: PointerEvent) => {
-    // The nearest one: a finger lands between two keys as often as on one.
-    let near: { key: HTMLElement; off: number } | null = null;
+  const readKeyRects = () => {
+    const list: {
+      key: HTMLElement;
+      left: number;
+      right: number;
+      top: number;
+      bottom: number;
+      height: number;
+    }[] = [];
     for (const key of board.current?.querySelectorAll<HTMLElement>("[data-key]") ?? []) {
       const { left, right, top, bottom, height } = key.getBoundingClientRect();
+      list.push({ key, left, right, top, bottom, height });
+    }
+    return list;
+  };
+
+  const keyAt = (event: PointerEvent, rects?: ReturnType<typeof readKeyRects>) => {
+    // The nearest one: a finger lands between two keys as often as on one.
+    let near: { key: HTMLElement; off: number } | null = null;
+    for (const { key, left, right, top, bottom, height } of rects ?? readKeyRects()) {
       const x = Math.max(left - event.clientX, 0, event.clientX - right);
       const y = Math.max(top - event.clientY, 0, event.clientY - bottom);
       const off = Math.hypot(x, y);
@@ -94,8 +112,13 @@ export function Keyboard({ empty, onKey, onSearch }: KeyboardProps) {
     // The field above keeps the focus.
     event.preventDefault();
     if (event.button) return;
-    const key = keyAt(event);
-    if (!key) return;
+    const rects = readKeyRects();
+    keyRects.current = rects;
+    const key = keyAt(event, rects);
+    if (!key) {
+      keyRects.current = null;
+      return;
+    }
     event.currentTarget.setPointerCapture(event.pointerId);
     hold(key);
     if (key.dataset.key === "back") {
@@ -110,7 +133,7 @@ export function Keyboard({ empty, onKey, onSearch }: KeyboardProps) {
 
   const slide = (event: PointerEvent<HTMLDivElement>) => {
     if (held.current === null || held.current === "back") return;
-    const key = keyAt(event);
+    const key = keyAt(event, keyRects.current ?? undefined);
     // Only between characters: a slide never ends on a key that does something else.
     if (key?.hasAttribute("data-letter")) hold(key);
   };
@@ -118,6 +141,7 @@ export function Keyboard({ empty, onKey, onSearch }: KeyboardProps) {
   const lift = (event: PointerEvent<HTMLDivElement>) => {
     const name = held.current;
     held.current = null;
+    keyRects.current = null;
     window.clearTimeout(timers.current.repeat);
     timers.current.linger = window.setTimeout(() => {
       setDown(null);
@@ -203,7 +227,7 @@ export function Keyboard({ empty, onKey, onSearch }: KeyboardProps) {
       {balloon && <Balloon {...balloon} />}
     </div>
   );
-}
+});
 
 /** The letter in large over the pressed key, grown out of it in one outline. */
 function Balloon({ text, x, y, w }: { text: string; x: number; y: number; w: number }) {

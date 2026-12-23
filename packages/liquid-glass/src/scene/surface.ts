@@ -8,20 +8,21 @@ import { fitRadii } from "../core/geometry";
 
 /** One CSS corner radius ("12px", "50%", "12px 8px") as a single circular radius. */
 function cornerRadius(value: string, width: number, height: number): number {
-  const parts = value.trim().split(/\s+/);
-  const resolve = (part: string | undefined, basis: number) => {
-    if (!part) return 0;
-    const number = parseFloat(part);
+  const trimmed = value.trim();
+  if (!trimmed || trimmed === "0px" || trimmed === "0") return 0;
+  // Common single-value computed radius (e.g. "12px", "999px", "50%"): avoid regex split.
+  if (trimmed.indexOf(" ") < 0 && trimmed.indexOf("\t") < 0) {
+    const number = parseFloat(trimmed);
     if (!Number.isFinite(number)) return 0;
-    return part.endsWith("%") ? (number / 100) * basis : number;
-  };
-  const horizontal = resolve(parts[0], width);
-  const vertical =
-    parts.length > 1
-      ? resolve(parts[1], height)
-      : parts[0]?.endsWith("%")
-        ? resolve(parts[0], height)
-        : horizontal;
+    return trimmed.endsWith("%") ? (number / 100) * Math.min(width, height) : number;
+  }
+  const parts = trimmed.split(/\s+/);
+  const p0 = parts[0];
+  const n0 = p0 ? parseFloat(p0) : 0;
+  const horizontal = Number.isFinite(n0) ? (p0?.endsWith("%") ? (n0 / 100) * width : n0) : 0;
+  const p1 = parts[1];
+  const n1 = p1 ? parseFloat(p1) : 0;
+  const vertical = Number.isFinite(n1) ? (p1?.endsWith("%") ? (n1 / 100) * height : n1) : 0;
   // Glass corners are circular: an elliptical corner becomes its smaller radius.
   return Math.min(horizontal, vertical);
 }
@@ -70,9 +71,15 @@ function liveStyle(element: Element): CSSStyleDeclaration {
 }
 
 const opacityOf = (style: CSSStyleDeclaration): number => {
-  const own = parseFloat(style.opacity);
+  const raw = style.opacity;
+  if (raw === "1" || raw === "") return 1;
+  if (raw === "0") return 0;
+  const own = parseFloat(raw);
   return Number.isFinite(own) ? own : 1;
 };
+
+/** Scratch ancestor chain for `opacityProduct`, always cleared before returning. */
+const opacityChain: Element[] = [];
 
 /**
  * The product of the opacity of an element and all its ancestors. `style` is the element's own
@@ -93,7 +100,8 @@ export function opacityProduct(
     cache.set(element, product);
     return product;
   }
-  const chain: Element[] = [];
+  const chain = opacityChain;
+  chain.length = 0;
   let product = 1;
   for (let node: Element | null = element; node; node = node.parentElement) {
     const cached = cache.get(node);
@@ -109,6 +117,7 @@ export function opacityProduct(
     product *= opacityOf(i === 0 && style ? style : liveStyle(node));
     cache.set(node, product);
   }
+  chain.length = 0;
   return product;
 }
 
@@ -253,12 +262,19 @@ export function deliveredBox(
   presented: number,
   dpr: number,
 ): number {
-  const shows = (width: number, height: number) =>
-    Math.abs(canvas.width - width) <= 1 && Math.abs(canvas.height - height) <= 1;
-  const index = boxes.findLastIndex(({ pixels }) => shows(pixels.width, pixels.height));
+  const cw = canvas.width;
+  const ch = canvas.height;
+  for (let i = boxes.length - 1; i >= 0; i -= 1) {
+    const pixels = boxes[i]!.pixels;
+    if (Math.abs(cw - pixels.width) <= 1 && Math.abs(ch - pixels.height) <= 1) return i;
+  }
   const { width, height } = canvas.style;
-  if (index >= 0 || shows(parseFloat(width) * dpr, parseFloat(height) * dpr)) return index;
-  return boxes.findLastIndex(({ frame }) => frame <= presented);
+  if (Math.abs(cw - parseFloat(width) * dpr) <= 1 && Math.abs(ch - parseFloat(height) * dpr) <= 1)
+    return -1;
+  for (let i = boxes.length - 1; i >= 0; i -= 1) {
+    if (boxes[i]!.frame <= presented) return i;
+  }
+  return -1;
 }
 
 /**
@@ -272,33 +288,66 @@ export function siblingStyles(
   size: { width: number; height: number },
   bleed: Bleed,
 ): Record<(typeof SIBLING_STYLES)[number], string> {
-  const parts: string[] = [];
   const translate = style.translate;
-  if (translate && translate !== "none") {
-    const [x = "0px", y = "0px", z = "0px"] = translate.split(/\s+/);
-    const resolve = (value: string, basis: number) =>
-      value.endsWith("%") ? `${(parseFloat(value) / 100) * basis}px` : value;
-    parts.push(`translate3d(${resolve(x, size.width)}, ${resolve(y, size.height)}, ${z})`);
-  }
   const rotate = style.rotate;
-  if (rotate && rotate !== "none") {
-    // "45deg", "x 45deg" or "1 0 0 45deg".
-    const values = rotate.split(/\s+/);
-    const axis = { x: "1, 0, 0", y: "0, 1, 0", z: "0, 0, 1" }[values[0] ?? ""];
-    if (values.length === 1) parts.push(`rotate(${values[0]})`);
-    else if (axis) parts.push(`rotate3d(${axis}, ${values[1]})`);
-    else parts.push(`rotate3d(${values.join(", ")})`);
-  }
   const scale = style.scale;
-  if (scale && scale !== "none")
-    parts.push(`scale3d(${[...scale.split(/\s+/), "1", "1"].slice(0, 3).join(", ")})`);
-  if (style.transform && style.transform !== "none") parts.push(style.transform);
-  const [ox = "0px", oy = "0px", oz = "0px"] = style.transformOrigin.split(/\s+/);
+  const rawTransform = style.transform;
+  const hasTranslate = Boolean(translate && translate !== "none");
+  const hasRotate = Boolean(rotate && rotate !== "none");
+  const hasScale = Boolean(scale && scale !== "none");
+  let transform: string;
+  if (!hasTranslate && !hasRotate && !hasScale) {
+    transform = rawTransform && rawTransform !== "none" ? rawTransform : "";
+  } else {
+    const parts: string[] = [];
+    if (hasTranslate) {
+      const [x = "0px", y = "0px", z = "0px"] = translate.split(/\s+/);
+      const rx = x.endsWith("%") ? `${(parseFloat(x) / 100) * size.width}px` : x;
+      const ry = y.endsWith("%") ? `${(parseFloat(y) / 100) * size.height}px` : y;
+      parts.push(`translate3d(${rx}, ${ry}, ${z})`);
+    }
+    if (hasRotate) {
+      // "45deg", "x 45deg" or "1 0 0 45deg".
+      const values = rotate.split(/\s+/);
+      const v0 = values[0];
+      if (values.length === 1) parts.push(`rotate(${v0})`);
+      else if (v0 === "x") parts.push(`rotate3d(1, 0, 0, ${values[1]})`);
+      else if (v0 === "y") parts.push(`rotate3d(0, 1, 0, ${values[1]})`);
+      else if (v0 === "z") parts.push(`rotate3d(0, 0, 1, ${values[1]})`);
+      else parts.push(`rotate3d(${values.join(", ")})`);
+    }
+    if (hasScale) {
+      const values = scale.split(/\s+/);
+      parts.push(`scale3d(${values[0] ?? "1"}, ${values[1] ?? "1"}, ${values[2] ?? "1"})`);
+    }
+    if (rawTransform && rawTransform !== "none") parts.push(rawTransform);
+    transform = parts.join(" ");
+  }
+  const origin = style.transformOrigin;
+  const sp1 = origin.indexOf(" ");
+  let ox: string;
+  let oy: string;
+  let oz: string;
+  if (sp1 < 0) {
+    ox = origin || "0px";
+    oy = "0px";
+    oz = "0px";
+  } else {
+    ox = origin.slice(0, sp1);
+    const sp2 = origin.indexOf(" ", sp1 + 1);
+    if (sp2 < 0) {
+      oy = origin.slice(sp1 + 1) || "0px";
+      oz = "0px";
+    } else {
+      oy = origin.slice(sp1 + 1, sp2) || "0px";
+      oz = origin.slice(sp2 + 1) || "0px";
+    }
+  }
   const [top, , , left] = bleed;
   return {
     position: style.position === "fixed" ? "fixed" : "absolute",
     zIndex: style.zIndex,
-    transform: parts.join(" "),
+    transform,
     transformOrigin: `${parseFloat(ox) + left}px ${parseFloat(oy) + top}px ${oz}`,
     opacity: style.opacity,
     visibility: style.visibility,

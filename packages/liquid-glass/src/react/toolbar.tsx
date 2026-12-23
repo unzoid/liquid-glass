@@ -12,13 +12,14 @@ import {
   chain,
   glideStyle,
   prefersReducedMotion,
-  rectIn,
+  rectInBasis,
   useGlassEngine,
   useGlassScene,
   useGlassSurface,
   useIsomorphicLayoutEffect,
   useMergedRef,
   useSurfaceMotion,
+  type ContainerBasis,
 } from "./hooks";
 
 export interface GlassToolbarProps extends ComponentPropsWithRef<"div"> {
@@ -67,24 +68,31 @@ function piecesOf(
   parts: readonly HTMLElement[] | null,
   vertical: boolean,
 ): Piece[] {
+  const barBox = bar.getBoundingClientRect();
+  const barW = bar.offsetWidth;
+  const barH = bar.offsetHeight;
+  const basis: ContainerBasis = {
+    left: barBox.left,
+    top: barBox.top,
+    sx: barW / (barBox.width || 1),
+    sy: barH / (barBox.height || 1),
+  };
   const piece = (tools: readonly HTMLElement[], rects: readonly Rect[], rect: Rect): Piece => ({
     tools,
     rect,
     places: rects.map((r) => ({ ...r, x: r.x - rect.x, y: r.y - rect.y })),
   });
   if (!parts) {
-    const tools = [...bar.children].filter(
-      (child): child is HTMLElement =>
-        child instanceof HTMLElement && !child.matches("[data-lg-canvas],[data-lg-ignore]"),
-    );
-    const whole = { x: 0, y: 0, width: bar.offsetWidth, height: bar.offsetHeight };
-    return [
-      piece(
-        tools,
-        tools.map((tool) => rectIn(tool, bar)),
-        whole,
-      ),
-    ];
+    const tools: HTMLElement[] = [];
+    const rects: Rect[] = [];
+    for (let i = 0; i < bar.children.length; i += 1) {
+      const child = bar.children[i];
+      if (child instanceof HTMLElement && !child.matches("[data-lg-canvas],[data-lg-ignore]")) {
+        tools.push(child);
+        rects.push(rectInBasis(child, basis));
+      }
+    }
+    return [piece(tools, rects, { x: 0, y: 0, width: barW, height: barH })];
   }
   const style = getComputedStyle(bar);
   const start = Number.parseFloat(vertical ? style.paddingTop : style.paddingLeft) || 0;
@@ -92,27 +100,37 @@ function piecesOf(
   const pieces: Piece[] = [];
   let tools: HTMLElement[] = [];
   let run: Rect[] = [];
+  let min = Infinity;
+  let max = -Infinity;
   const flush = () => {
     if (run.length === 0) return;
-    const from = Math.min(...run.map((r) => (vertical ? r.y : r.x))) - start;
-    const to = Math.max(...run.map((r) => (vertical ? r.y + r.height : r.x + r.width))) + end;
+    const from = min - start;
+    const to = max + end;
     pieces.push(
       piece(
         tools,
         run,
         vertical
-          ? { x: 0, y: from, width: bar.offsetWidth, height: to - from }
-          : { x: from, y: 0, width: to - from, height: bar.offsetHeight },
+          ? { x: 0, y: from, width: barW, height: to - from }
+          : { x: from, y: 0, width: to - from, height: barH },
       ),
     );
     tools = [];
     run = [];
+    min = Infinity;
+    max = -Infinity;
   };
-  for (const part of parts) {
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i]!;
     if (part.hasAttribute("data-lg-toolbar-spacer")) flush();
     else {
+      const r = rectInBasis(part, basis);
       tools.push(part);
-      run.push(rectIn(part, bar));
+      run.push(r);
+      const a = vertical ? r.y : r.x;
+      const b = vertical ? r.y + r.height : r.x + r.width;
+      if (a < min) min = a;
+      if (b > max) max = b;
     }
   }
   flush();
@@ -214,12 +232,15 @@ export function GlassToolbar({
   } | null>(null);
   /** Tools whose glass a menu has. */
   const away = useRef(new Set<HTMLElement>());
+  const radiusKey = Array.isArray(radius) ? radius.join(",") : radius;
+  const radiusRef = useRef(radius);
+  useIsomorphicLayoutEffect(() => {
+    radiusRef.current = radius;
+  });
   // Spacers split the bar into separate pieces of glass, re-measured whenever the layout may
   // have moved them.
-  const wake = useSurfaceMotion(
-    surface,
-    "clusters",
-    (_now, dt, s) => {
+  const step = useCallback(
+    (_now: number, dt: number, s: { element: HTMLElement }) => {
       const press = pressed.current;
       const parts = split.current;
       const given = away.current;
@@ -250,34 +271,56 @@ export function GlassToolbar({
         if (resting) pressed.current = null;
       }
       if (resting && !parts) return unsplit;
-      const shapes = pieces
-        .filter((piece) => !piece.tools.some((tool) => given.has(tool)))
-        .flatMap((piece): Shape[] => {
-          const { rect } = piece;
-          const radii = radiiOf(radius, rect);
-          if (!resting && engine && piece === press?.piece)
-            return engine.pressShapes(frame, radii).map((shape) => ({
+      const currentRadius = radiusRef.current;
+      const shapes: Shape[] = [];
+      for (let i = 0; i < pieces.length; i += 1) {
+        const piece = pieces[i]!;
+        let hidden = false;
+        for (let j = 0; j < piece.tools.length; j += 1) {
+          if (given.has(piece.tools[j]!)) {
+            hidden = true;
+            break;
+          }
+        }
+        if (hidden) continue;
+        const { rect } = piece;
+        const radii = radiiOf(currentRadius, rect);
+        if (!resting && engine && piece === press?.piece) {
+          const pressedShapes = engine.pressShapes(frame, radii);
+          for (let k = 0; k < pressedShapes.length; k += 1) {
+            const shape = pressedShapes[k]!;
+            shapes.push({
               ...shape,
-              rect: { ...shape.rect, x: shape.rect.x + rect.x, y: shape.rect.y + rect.y },
-            }));
-          return [
-            {
-              role: "body",
-              rect,
-              radii,
-              lift: 0,
-              magnify: 1,
-              alpha: 1,
-              merge: 0,
-              tint: null,
-              light: 0,
-            },
-          ];
-        });
+              rect: {
+                x: shape.rect.x + rect.x,
+                y: shape.rect.y + rect.y,
+                width: shape.rect.width,
+                height: shape.rect.height,
+              },
+            });
+          }
+        } else {
+          shapes.push({
+            role: "body",
+            rect,
+            radii,
+            lift: 0,
+            magnify: 1,
+            alpha: 1,
+            merge: 0,
+            tint: null,
+            light: 0,
+          });
+        }
+      }
       return { shapes, moving: frame?.moving ?? false };
     },
-    "layout",
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [vertical, machine, scene, engine, radiusKey],
   );
+  const wake = useSurfaceMotion(surface, "clusters", step, "layout", {
+    trackLayout: () => split.current !== null || pressed.current !== null,
+  });
 
   const release = useRef<(() => void) | null>(null);
   const start = (event: PointerEvent<HTMLElement>) => {
@@ -331,10 +374,10 @@ export function GlassToolbar({
       wake();
     };
     const letGo = () => release.current?.();
-    view.addEventListener("pointermove", move, true);
-    view.addEventListener("pointerup", up, true);
-    view.addEventListener("pointercancel", up, true);
-    view.addEventListener("blur", letGo);
+    view.addEventListener("pointermove", move, { capture: true, passive: true });
+    view.addEventListener("pointerup", up, { capture: true, passive: true });
+    view.addEventListener("pointercancel", up, { capture: true, passive: true });
+    view.addEventListener("blur", letGo, { passive: true });
     machine.size(piece.rect.width, piece.rect.height);
     machine.press(point(event));
     wake();
@@ -389,6 +432,7 @@ export function GlassToolbar({
       toolRuns.delete(element);
     };
   }, [element, surface, runOf]);
+  const findRef = useRef<(() => void) | null>(null);
   useIsomorphicLayoutEffect(() => {
     if (!element) return;
     // A tool that changes size (a label that changes) moves the runs after it.
@@ -400,10 +444,11 @@ export function GlassToolbar({
       resized.disconnect();
       for (const part of split.current ?? []) resized.observe(part);
     };
+    findRef.current = find;
     find();
     const changed = new MutationObserver(() => {
       find();
-      wake();
+      if (split.current) wake();
     });
     changed.observe(element, {
       childList: true,
@@ -417,13 +462,18 @@ export function GlassToolbar({
         "data-lg-menu-popup",
       ],
     });
-    wake();
+    if (split.current) wake();
     return () => {
       changed.disconnect();
       resized?.disconnect();
+      findRef.current = null;
       split.current = null;
     };
   }, [element, wake]);
+  useIsomorphicLayoutEffect(() => {
+    findRef.current?.();
+    if (split.current) wake();
+  }, [children, wake]);
   const [hovered, setHovered] = useState<HTMLElement | null>(null);
   const [focused, setFocused] = useState<HTMLElement | null>(null);
 

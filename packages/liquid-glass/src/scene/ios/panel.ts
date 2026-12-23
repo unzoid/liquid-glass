@@ -17,7 +17,8 @@ export function isRevealStyle({ attributeName, target }: MutationRecord): boolea
     attributeName === "style" &&
     target instanceof HTMLElement &&
     (target.hasAttribute("data-lg-receding") ||
-      (target.matches("[data-lg-popover-clip],[data-lg-dialog-content]") &&
+      ((target.hasAttribute("data-lg-popover-clip") ||
+        target.hasAttribute("data-lg-dialog-content")) &&
         target.parentElement?.hasAttribute("data-lg-revealing") === true))
   );
 }
@@ -88,7 +89,7 @@ export function playTracks<T>(
     return null;
   const animations: Animation[] = [];
   const panels = tracks
-    .filter(({ element }) => element.matches("[data-lg-dialog-popup]"))
+    .filter(({ element }) => element.hasAttribute("data-lg-dialog-popup"))
     .map(({ element }) => ({
       element,
       box: { ...(panelBoxes.get(element) ?? fromDomRect(element.getBoundingClientRect())) },

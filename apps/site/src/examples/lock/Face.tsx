@@ -1,11 +1,13 @@
 import { GlassSurface } from "@moerat/liquid-glass/react";
-import { memo, useId } from "react";
+import { memo, useId, useMemo } from "react";
 import { LinkGlyph, RainGlyph } from "../symbols";
 import { CLOCK, clockFace } from "./clock";
 import { wallpaperOf } from "./wallpapers";
 import type { Card } from "./wallpapers";
 
 export const CLOCK_TOP = 114;
+/** Margin around the clock so its 5 px drop shadow is never clipped by the SVG box. */
+const SHADOW_PAD = 16;
 
 interface FaceProps {
   readonly card: Card;
@@ -24,7 +26,10 @@ interface FaceProps {
 export const Face = memo(function Face({ card, time, date, width, height, live }: FaceProps) {
   const id = useId();
   const { wallpaper } = card;
-  const clock = clockFace(time, width / 2, CLOCK_TOP, card.height, card.weight, width - 62);
+  const clock = useMemo(
+    () => clockFace(time, width / 2, CLOCK_TOP, card.height, card.weight, width - 62),
+    [time, width, card.height, card.weight],
+  );
   const glass = card.style === "glass";
   const bounds = {
     x: 0,
@@ -32,15 +37,31 @@ export const Face = memo(function Face({ card, time, date, width, height, live }
     width,
     height: card.height,
   };
+  // Tightly bound the SVG to the clock + its drop shadow instead of rasterizing the full screen.
+  const svgLeft = Math.max(0, Math.floor(clock.left - SHADOW_PAD));
+  const svgRight = Math.min(width, Math.ceil(clock.left + clock.width + SHADOW_PAD));
+  const svgTop = Math.max(0, CLOCK_TOP - SHADOW_PAD);
+  const svgBottom = Math.min(height, Math.ceil(CLOCK_TOP + card.height + SHADOW_PAD + 2));
+  const svgWidth = Math.max(1, svgRight - svgLeft);
+  const svgHeight = Math.max(1, svgBottom - svgTop);
+  const loading = live ? "eager" : "lazy";
   return (
     <>
-      <img className="lk-paper" src={wallpaperOf(wallpaper.id)} alt="" draggable={false} />
+      <img
+        className="lk-paper"
+        src={wallpaperOf(wallpaper.id)}
+        alt=""
+        loading={loading}
+        decoding="async"
+        draggable={false}
+      />
       <p className="lk-date">{date}</p>
       <svg
         className="lk-clock"
-        width={width}
-        height={height}
-        viewBox={`0 0 ${width} ${height}`}
+        style={{ top: svgTop, left: svgLeft }}
+        width={svgWidth}
+        height={svgHeight}
+        viewBox={`${svgLeft} ${svgTop} ${svgWidth} ${svgHeight}`}
         role="img"
         aria-label={time}
       >
@@ -79,6 +100,8 @@ export const Face = memo(function Face({ card, time, date, width, height, live }
               <g mask={`url(#${id}m)`}>
                 <image
                   href={wallpaperOf(wallpaper.id, "lit")}
+                  x={0}
+                  y={0}
                   width={width}
                   height={height}
                   preserveAspectRatio="xMidYMid slice"
@@ -97,6 +120,8 @@ export const Face = memo(function Face({ card, time, date, width, height, live }
           className="lk-paper"
           src={wallpaperOf(wallpaper.id, "front")}
           alt=""
+          loading={loading}
+          decoding="async"
           draggable={false}
         />
       )}

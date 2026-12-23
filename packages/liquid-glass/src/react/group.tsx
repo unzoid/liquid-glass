@@ -8,9 +8,11 @@ import {
   SceneContext,
   SurfaceContext,
   rectIn,
+  rectInBasis,
   useGlassSurface,
   useMergedRef,
   useSurfaceMotion,
+  type ContainerBasis,
 } from "./hooks";
 
 export interface GlassGroupProps extends ComponentPropsWithRef<"div"> {
@@ -42,10 +44,15 @@ export const morphScale = new WeakMap<HTMLElement, number>();
 // the spring's pose this tick, even when the displayed piece still has scale 0.
 export const morphPose = new WeakMap<HTMLElement, { x: number; y: number; scale: number }>();
 
-export function morphRect(element: HTMLElement, host: HTMLElement): Rect {
+export function morphRect(
+  element: HTMLElement,
+  host: HTMLElement,
+  hostBasis?: ContainerBasis,
+): Rect {
   const piece = element.closest<HTMLElement>("[data-lg-piece]");
   const pose = piece && morphPose.get(piece);
-  if (!piece || !pose || piece.parentElement !== host) return rectIn(element, host);
+  if (!piece || !pose || piece.parentElement !== host)
+    return hostBasis ? rectInBasis(element, hostBasis) : rectIn(element, host);
   const { x, y, scale } = pose;
   const local =
     element.offsetParent === piece
@@ -197,67 +204,99 @@ export function GlassGroup({
     const merge = Math.max(0, spacing) * MERGE_PER_SPACING * (morphScale.get(host) ?? 1);
     const shapes: Shape[] = [];
     const morph = host.hasAttribute("data-lg-morph");
+    // Read host geometry once for all members instead of per-member in rectIn.
+    const hostBox = host.getBoundingClientRect();
+    const w = host.offsetWidth;
+    const h = host.offsetHeight;
+    const hostBasis: ContainerBasis = {
+      left: hostBox.left,
+      top: hostBox.top,
+      sx: w / (hostBox.width || 1),
+      sy: h / (hostBox.height || 1),
+    };
+    let past = 0;
     for (const member of members.current.values()) {
+      const groupShaped = member.element.hasAttribute("data-lg-group-shaped");
+      const hidden = !member.element.isConnected || member.element.hasAttribute("data-lg-hidden");
+      if (hidden && !groupShaped) continue;
+      const at = morph
+        ? morphRect(member.element, host, hostBasis)
+        : rectInBasis(member.element, hostBasis);
+      if (groupShaped) {
+        const grow = Math.max(at.width, at.height) / 3;
+        past = Math.max(
+          past,
+          -at.x + grow,
+          -at.y + grow,
+          at.x + at.width - w + grow,
+          at.y + at.height - h + grow,
+        );
+      }
       // A member another part draws for a while (a menu's button while it morphs) is skipped.
-      if (!member.element.isConnected || member.element.hasAttribute("data-lg-hidden")) continue;
-      const at = morph ? morphRect(member.element, host) : rectIn(member.element, host);
+      if (hidden) continue;
       // Morph pieces scale around their centers. Their local press shapes and radii
       // need the same transform as the DOM labels, in the group's coordinate space.
       const scale = morph ? at.width / (member.element.offsetWidth || 1) : 1;
       if (scale <= 0.001) continue;
-      const own = [...member.layers.values()].flat();
-      const groupedBody = !member.element.hasAttribute("data-lg-group-shaped");
-      if ((member.options.body ?? true) && groupedBody && !own.some((s) => s.role === "body"))
-        own.unshift({
+      const groupedBody = !groupShaped;
+      let hasBody = false;
+      for (const layerShapes of member.layers.values()) {
+        for (let i = 0; i < layerShapes.length; i += 1) {
+          if (layerShapes[i]!.role === "body") {
+            hasBody = true;
+            break;
+          }
+        }
+        if (hasBody) break;
+      }
+      if ((member.options.body ?? true) && groupedBody && !hasBody) {
+        const radii = radiiOf(member);
+        shapes.push({
           role: "body",
-          rect: { x: 0, y: 0, width: at.width / scale, height: at.height / scale },
-          radii: radiiOf(member),
+          stretchLabels: false,
+          taperMerge: morph,
+          rect: { x: at.x, y: at.y, width: at.width, height: at.height },
+          radii:
+            scale === 1
+              ? radii
+              : [radii[0] * scale, radii[1] * scale, radii[2] * scale, radii[3] * scale],
           lift: 0,
           magnify: 1,
           alpha: 1,
-          merge: 0,
+          merge,
           tint: null,
           light: 0,
         });
-      for (const s of own)
-        shapes.push({
-          ...s,
-          // The texture belongs to the whole group, never one pressed member.
-          stretchLabels: false,
-          taperMerge: morph && groupedBody && s.role === "body",
-          rect: {
-            x: s.rect.x * scale + at.x,
-            y: s.rect.y * scale + at.y,
-            width: s.rect.width * scale,
-            height: s.rect.height * scale,
-          },
-          radii:
-            scale === 1
-              ? s.radii
-              : [s.radii[0] * scale, s.radii[1] * scale, s.radii[2] * scale, s.radii[3] * scale],
-          // A member that shapes itself (a menu's morph) sets its own melt.
-          merge: s.role === "body" && groupedBody ? merge : s.merge,
-        });
+      }
+      for (const layerShapes of member.layers.values()) {
+        for (let i = 0; i < layerShapes.length; i += 1) {
+          const s = layerShapes[i]!;
+          shapes.push({
+            ...s,
+            // The texture belongs to the whole group, never one pressed member.
+            stretchLabels: false,
+            taperMerge: morph && groupedBody && s.role === "body",
+            rect: {
+              x: s.rect.x * scale + at.x,
+              y: s.rect.y * scale + at.y,
+              width: s.rect.width * scale,
+              height: s.rect.height * scale,
+            },
+            radii:
+              scale === 1
+                ? s.radii
+                : [s.radii[0] * scale, s.radii[1] * scale, s.radii[2] * scale, s.radii[3] * scale],
+            // A member that shapes itself (a menu's morph) sets its own melt.
+            merge: s.role === "body" && groupedBody ? merge : s.merge,
+          });
+        }
+      }
     }
     // Keep room on the canvas for everything drawn, in steps so it rarely resizes. A member that
     // draws its own shapes (a menu panel) gets room for its whole box, a third more for its
     // overshoot, from its first frame, so the canvas is sized once rather than as it grows.
-    let past = 0;
-    const w = host.offsetWidth;
-    const h = host.offsetHeight;
-    for (const member of members.current.values()) {
-      if (!member.element.hasAttribute("data-lg-group-shaped")) continue;
-      const r = rectIn(member.element, host);
-      const grow = Math.max(r.width, r.height) / 3;
-      past = Math.max(
-        past,
-        -r.x + grow,
-        -r.y + grow,
-        r.x + r.width - w + grow,
-        r.y + r.height - h + grow,
-      );
-    }
-    for (const s of shapes)
+    for (let i = 0; i < shapes.length; i += 1) {
+      const s = shapes[i]!;
       past = Math.max(
         past,
         -s.rect.x,
@@ -265,6 +304,7 @@ export function GlassGroup({
         s.rect.x + s.rect.width - w,
         s.rect.y + s.rect.height - h,
       );
+    }
     const needed = Math.ceil((past + 4) / 32) * 32;
     if (needed > extent.current) {
       extent.current = needed;
@@ -276,12 +316,8 @@ export function GlassGroup({
 
   // Re-measure members when layout moves or a member updates its own shapes, sleeping when only
   // unrelated shape-only glass elsewhere on the page animates.
-  const wake = useSurfaceMotion(
-    surface,
-    "members",
-    () => ({ shapes: compose(), moving: false }),
-    "layout",
-  );
+  const step = useCallback(() => ({ shapes: compose(), moving: false }), [compose]);
+  const wake = useSurfaceMotion(surface, "members", step, "layout");
 
   const push = useCallback(() => {
     group.current.surface?.setShapes(compose(), "members");

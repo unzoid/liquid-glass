@@ -1,4 +1,4 @@
-import { useContext, useEffect, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { createSpring, springSet, springTo, stepSpring } from "../core/spring";
 import { createMorph, type Morph } from "../motion/menu";
@@ -65,13 +65,18 @@ export interface GlassPopoverPopupProps extends Omit<GlassCalloutProps, "pointAt
 }
 
 export function GlassPopoverPopup({ container, ...props }: GlassPopoverPopupProps) {
+  const dialog = useDialog("GlassPopoverPopup");
   const scene = useContext(SceneContext);
+  const [shown, setShown] = useState(dialog.open);
+  if (dialog.open && !shown) setShown(true);
+  const exit = useCallback(() => setShown(false), []);
+  if (!shown) return null;
   const target =
     container ?? scene?.root ?? (typeof document === "undefined" ? null : document.body);
   return target
     ? createPortal(
         <GroupContext value={null}>
-          <Panel {...props} />
+          <Panel {...props} onExited={exit} />
         </GroupContext>,
         target,
       )
@@ -92,6 +97,7 @@ function Panel({
   width = 300,
   maxHeight = Infinity,
   autoFocus = true,
+  onExited,
   ref,
   style,
   children,
@@ -99,11 +105,10 @@ function Panel({
   onFocusCapture,
   onKeyDown,
   ...props
-}: GlassPopoverPopupProps) {
+}: GlassPopoverPopupProps & { onExited: () => void }) {
   const dialog = useDialog("GlassPopoverPopup");
   const scene = useContext(SceneContext)?.scene ?? null;
   const { open, trigger, dismissible, setOpen } = dialog;
-  const [shown, setShown] = useState(open);
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const panel = useRef<HTMLDivElement>(null);
   const clip = useRef<HTMLDivElement>(null);
@@ -128,10 +133,8 @@ function Panel({
   const [position] = useState(() => ({ x: createSpring(), y: createSpring() }));
   const inside = useRef(new WeakSet<Event>());
   const wasOpen = useRef(false);
-  if (open && !shown) setShown(true);
 
   useIsomorphicLayoutEffect(() => {
-    if (!shown) return;
     const source = trigger.current,
       node = panel.current,
       content = inner.current;
@@ -211,10 +214,10 @@ function Panel({
         seen.top > window.innerHeight ||
         seen.left > window.innerWidth
       ) {
-        node.style.visibility = "hidden";
+        if (node.style.visibility !== "hidden") node.style.visibility = "hidden";
         return;
       }
-      node.style.visibility = "";
+      // Read all layout/computed properties before writing styles to avoid forced reflows.
       const frame = frameOf(container);
       const r = intoFrame(frame, seen);
       const below = frame.height - r.y - r.height;
@@ -231,6 +234,7 @@ function Panel({
       // bounds change while menus open and must never reposition a top popover.
       const natural = Math.min(maxHeight, body.offsetHeight);
       const size = { width: node.offsetWidth, height: natural };
+      if (node.style.visibility) node.style.visibility = "";
       const mode = replaceTrigger ? "over" : "beside";
       let next = placePanel(r, size, preferred, logical, gap, 0, mode, frame);
       if (!replaceTrigger && (next.side === "left" || next.side === "right")) {
@@ -260,7 +264,8 @@ function Panel({
         button: { x: r.x - left, y: r.y - top, width: r.width, height: r.height },
         side: next.side,
       };
-      node.style.transformOrigin = replaceTrigger && !morphing ? "0px 0px" : `${ax}px ${ay}px`;
+      const origin = replaceTrigger && !morphing ? "0px 0px" : `${ax}px ${ay}px`;
+      if (node.style.transformOrigin !== origin) node.style.transformOrigin = origin;
       // Spring between explicit placements, but follow scrolling and resizing
       // directly. Keep the current velocity if another choice interrupts a move.
       const animate = initial && node.style.left !== "" && !prefersReducedMotion();
@@ -278,7 +283,8 @@ function Panel({
       initial = false;
       paint();
       if (node.dataset.side !== next.side) node.dataset.side = next.side;
-      content.style.maxHeight = next.maxHeight + "px";
+      const nextMaxHeight = next.maxHeight + "px";
+      if (content.style.maxHeight !== nextMaxHeight) content.style.maxHeight = nextMaxHeight;
     };
     layout();
     let last = performance.now();
@@ -318,8 +324,8 @@ function Panel({
         return;
       layout();
     };
-    window.addEventListener("scroll", scroll, true);
-    window.addEventListener("resize", refresh);
+    window.addEventListener("scroll", scroll, { capture: true, passive: true });
+    window.addEventListener("resize", refresh, { passive: true });
     return () => {
       stopMotion?.();
       release?.();
@@ -340,7 +346,6 @@ function Panel({
     };
   }, [
     scene,
-    shown,
     trigger,
     align,
     side,
@@ -359,7 +364,7 @@ function Panel({
     const mask = clip.current;
     const scroll = inner.current;
     const source = trigger.current;
-    if (!shown || !node || !mask || !scroll || !source) return;
+    if (!node || !mask || !scroll || !source) return;
     if (!morphing) {
       if (morph.current) {
         surface?.setShapes([], "morph");
@@ -396,13 +401,13 @@ function Panel({
       immediate,
       onClosed() {
         morph.current = null;
-        setShown(false);
+        onExited();
       },
     });
-  }, [open, shown, trigger, morphing, scene, surface, radius]);
+  }, [open, trigger, morphing, scene, surface, radius, onExited]);
 
   usePanelTransition({
-    enabled: shown && !morphing,
+    enabled: !morphing,
     open,
     panel,
     mask: clip,
@@ -414,7 +419,7 @@ function Panel({
     radius,
     arrow,
     replace: replaceTrigger,
-    onClosed: () => setShown(false),
+    onClosed: onExited,
   });
 
   useIsomorphicLayoutEffect(() => {
@@ -449,8 +454,8 @@ function Panel({
       e.preventDefault();
       setOpen(false);
     };
-    document.addEventListener("pointerdown", outside);
-    document.addEventListener("focusin", outside);
+    document.addEventListener("pointerdown", outside, { passive: true });
+    document.addEventListener("focusin", outside, { passive: true });
     document.addEventListener("keydown", key);
     return () => {
       document.removeEventListener("pointerdown", outside);
@@ -459,7 +464,6 @@ function Panel({
     };
   }, [open, dismissible, setOpen, trigger]);
 
-  if (!shown) return null;
   return (
     <div
       {...props}

@@ -55,6 +55,7 @@
  */
 
 import type { DisplayListPatch, Rect, Rgba } from "../protocol";
+import { REFLECTION_REACH } from "../core/backdrop";
 import { isScripted } from "../scene/activity";
 import { isRevealStyle } from "../scene/ios/panel";
 import { transformOnlyChange } from "../scene/stacking";
@@ -141,8 +142,8 @@ interface GlassRect {
   readonly onScreen: boolean;
 }
 
-/** Glass reaches this far beyond a surface's box (refraction and shadow). */
-const GLASS_MARGIN = 32;
+/** Include the frost around the farthest reflection when scheduling nearby changes. */
+const GLASS_MARGIN = REFLECTION_REACH + 40;
 /**
  * The longest idle-time capture waits for motion to end. Content no glass shows is restyled
  * every frame of some animations (a menu's items as it opens); capturing it in between would
@@ -216,6 +217,7 @@ export function createCapture(
 
   const walker = new Walker(root, frames, store, ledger, {
     surfaceOf: (element) => host.surfaceOf(element),
+    surfaces: () => host.surfaces(),
     sourceOf: (element, size) => sources.resourceOf(element, size),
     loaded: (element) => {
       mark(element, "deep");
@@ -297,12 +299,6 @@ export function createCapture(
       ? (node as Element).hasAttribute("data-lg-canvas") ||
         (node as Element).hasAttribute("data-lg-ignore")
       : node.nodeType === 8;
-
-  /** Inside an element the capture skips (the scene's own helpers, glass canvases). */
-  const skipped = (node: Node): boolean => {
-    const element = node.nodeType === 1 ? (node as Element) : node.parentElement;
-    return !!element?.closest("[data-lg-ignore],[data-lg-canvas]");
-  };
 
   // Glass moved by script (a transform written every frame on a wrapper around a surface) must
   // not recapture anything: the scene measures surfaces every frame and their own items follow
@@ -404,11 +400,28 @@ export function createCapture(
     return before === signature;
   }
 
+  const allIgnorable = (list: NodeList): boolean => {
+    for (let i = 0; i < list.length; i += 1) if (!ignorable(list[i]!)) return false;
+    return true;
+  };
+
   const mutations = new MutationObserver((records) => {
     let any = false;
-    for (const record of records) {
+    const skipCache = records.length > 1 ? new Map<Element, boolean>() : null;
+    const isSkipped = (node: Node): boolean => {
+      const element = node.nodeType === 1 ? (node as Element) : node.parentElement;
+      if (!element) return false;
+      if (!skipCache) return !!element.closest("[data-lg-ignore],[data-lg-canvas]");
+      const known = skipCache.get(element);
+      if (known !== undefined) return known;
+      const result = !!element.closest("[data-lg-ignore],[data-lg-canvas]");
+      skipCache.set(element, result);
+      return result;
+    };
+    for (let i = 0; i < records.length; i += 1) {
+      const record = records[i]!;
       const target = record.target;
-      if (skipped(target)) continue;
+      if (isSkipped(target)) continue;
       if (record.type === "attributes") {
         const name = record.attributeName ?? "";
         if (name.startsWith("data-lg-")) continue;
@@ -423,8 +436,10 @@ export function createCapture(
         if (svg) touchSvg(svg);
         any = mark(svg ?? target.parentElement, svg ? "deep" : "shallow") !== null || any;
       } else {
-        const nodes = [...record.addedNodes, ...record.removedNodes];
-        if (nodes.length && nodes.every(ignorable)) continue;
+        const added = record.addedNodes;
+        const removed = record.removedNodes;
+        if ((added.length || removed.length) && allIgnorable(added) && allIgnorable(removed))
+          continue;
         const svg = outermostSvg(target);
         if (svg) touchSvg(svg);
         any = mark(svg ?? target, svg ? "deep" : "shallow") !== null || any;
@@ -546,8 +561,10 @@ export function createCapture(
   listen(root, "pointerover", hover);
   listen(root, "pointerout", hover);
 
+  let anyScrollerMoved = false;
   const scrolled = (state: ScrollerState) => {
     state.moved = true;
+    anyScrollerMoved = true;
     for (const record of state.sticky) stickies.add(record);
     if (host.onScrolled) host.onScrolled();
     else host.requestFrame();
@@ -588,6 +605,16 @@ export function createCapture(
     },
     { passive: true, signal },
   );
+  // Release unused idle bitmaps immediately when backgrounded to lower mobile tab jetsam risk.
+  document.addEventListener?.(
+    "visibilitychange",
+    () => {
+      if (destroyed || document.visibilityState !== "hidden") return;
+      store.trim(0, 0);
+      send();
+    },
+    { passive: true, signal },
+  );
 
   const watchResolution = () => {
     if (typeof matchMedia !== "function") return;
@@ -595,7 +622,7 @@ export function createCapture(
     mq?.addEventListener?.(
       "change",
       () => {
-        walker.epoch += 1;
+        walker.bumpEpoch();
         mark(root, "deep");
         forced.add(root);
         host.requestFrame();
@@ -610,7 +637,7 @@ export function createCapture(
     "loadingdone",
     () => {
       // Runs drawn with a fallback font must not be reused.
-      walker.epoch += 1;
+      walker.bumpEpoch();
       resetMetrics();
       mark(root, "deep");
       schedule();
@@ -666,11 +693,19 @@ export function createCapture(
     const ownSurface = host.surfaceOf(record.el);
     const owner = ownSurface ? ownSurface.id : record.input.owner;
     const list = glassRects();
-    if (
-      owner !== 0 &&
-      (ownSurface?.labelsInGlass || list.some((g) => g.id === owner && g.labelsInGlass))
-    )
-      return true;
+    let ownerRank: number | undefined;
+    if (owner !== 0) {
+      if (ownSurface?.labelsInGlass) return true;
+      for (let i = 0; i < list.length; i += 1) {
+        const g = list[i]!;
+        if (g.id === owner) {
+          if (g.labelsInGlass) return true;
+          ownerRank = g.rank;
+          break;
+        }
+      }
+    }
+    if (list.length === 0) return false;
     let rect = record.rect;
     let scroller = record.boxScroller;
     for (let up = record.parent; (rect.width <= 0 || rect.height <= 0) && up; up = up.parent) {
@@ -678,20 +713,31 @@ export function createCapture(
       scroller = up.boxScroller;
     }
     const chain = frames.chain(scroller);
-    const now = shift(rect, -chain.x, -chain.y);
+    const nx = rect.x - chain.x;
+    const ny = rect.y - chain.y;
+    const nx1 = nx + rect.width;
+    const ny1 = ny + rect.height;
     // Glass off screen draws nothing: what is under it is captured once it is back, or when idle.
-    if (owner === 0) return list.some((g) => g.onScreen && intersects(g.rect, now));
+    if (owner === 0) {
+      for (let i = 0; i < list.length; i += 1) {
+        const g = list[i]!;
+        if (!g.onScreen) continue;
+        const r = g.rect;
+        if (r.x < nx1 && nx < r.x + r.width && r.y < ny1 && ny < r.y + r.height) return true;
+      }
+      return false;
+    }
     // A surface's own content paints over its glass, so only glass painted after that surface
     // sees it: a menu's items are no backdrop for the trigger and toolbar it opened from, and
     // its morph restyling them every frame needn't capture them every frame.
-    const ownerRank = list.find((g) => g.id === owner)?.rank;
-    return list.some(
-      (g) =>
-        g.onScreen &&
-        g.id !== owner &&
-        (ownerRank === undefined || g.rank === undefined || g.rank > ownerRank) &&
-        intersects(g.rect, now),
-    );
+    for (let i = 0; i < list.length; i += 1) {
+      const g = list[i]!;
+      if (!g.onScreen || g.id === owner) continue;
+      if (ownerRank !== undefined && g.rank !== undefined && g.rank <= ownerRank) continue;
+      const r = g.rect;
+      if (r.x < nx1 && nx < r.x + r.width && r.y < ny1 && ny < r.y + r.height) return true;
+    }
+    return false;
   }
 
   // -------------------------------------------------------------------------------------------
@@ -739,18 +785,42 @@ export function createCapture(
     walker.recull(record, state.id);
   }
 
-  function run(entries: [Element, Mode][], reculls: ScrollerState[], moved: ElementRecord[]): void {
+  function run(
+    entries: readonly [Element, Mode][],
+    reculls: readonly ScrollerState[],
+    moved: readonly ElementRecord[],
+  ): void {
     telemetry.time("page.capture", () => {
       const first = !walker.records.has(root);
-      const full = first || entries.some(([element, mode]) => element === root && mode === "deep");
-      const targets = entries.map(([element]) => element);
-      for (const state of reculls) targets.push(state.el ?? root);
-      for (const record of moved) targets.push(record.el);
+      let full = first;
+      const targets: Element[] = [];
+      for (let i = 0; i < entries.length; i += 1) {
+        const entry = entries[i]!;
+        targets.push(entry[0]);
+        if (entry[0] === root && entry[1] === "deep") full = true;
+      }
+      for (let i = 0; i < reculls.length; i += 1) targets.push(reculls[i]!.el ?? root);
+      for (let i = 0; i < moved.length; i += 1) targets.push(moved[i]!.el);
       walker.begin(targets, full);
       try {
         if (first) {
           walker.walk(root, rootWalk(), null, true);
-        } else {
+        } else if (entries.length === 1) {
+          const [element, mode] = entries[0]!;
+          const record = walker.records.get(element);
+          if (record) {
+            const before = record.rect;
+            walker.walk(element, record.input, record.parent, mode === "deep");
+            if (record.parent && !rectEqual(before, record.rect)) {
+              for (let at: ElementRecord | null = record.parent; at; at = at.parent) {
+                if (walker.records.get(at.el) !== at) break;
+                const prev = at.rect;
+                walker.walk(at.el, at.input, at.parent, false);
+                if (rectEqual(prev, at.rect)) break;
+              }
+            }
+          }
+        } else if (entries.length > 1) {
           const ordered = entries.map(([element, mode]) => ({
             element,
             mode,
@@ -772,15 +842,18 @@ export function createCapture(
             if (record.parent && !rectEqual(before, record.rect)) changed.add(record.parent);
           }
           // A box that changed size moves its siblings and may resize its ancestors.
-          const parents = [...changed].sort((a, b) => depthOf(b.el) - depthOf(a.el));
-          const settled = new Set<ElementRecord>();
-          for (const parent of parents) {
-            for (let at: ElementRecord | null = parent; at && !settled.has(at); at = at.parent) {
-              settled.add(at);
-              if (walker.records.get(at.el) !== at) break;
-              const before = at.rect;
-              walker.walk(at.el, at.input, at.parent, false);
-              if (rectEqual(before, at.rect)) break;
+          if (changed.size) {
+            const parents = [...changed].map((record) => ({ record, depth: depthOf(record.el) }));
+            if (parents.length > 1) parents.sort((a, b) => b.depth - a.depth);
+            const settled = new Set<ElementRecord>();
+            for (const { record: parent } of parents) {
+              for (let at: ElementRecord | null = parent; at && !settled.has(at); at = at.parent) {
+                settled.add(at);
+                if (walker.records.get(at.el) !== at) break;
+                const before = at.rect;
+                walker.walk(at.el, at.input, at.parent, false);
+                if (rectEqual(before, at.rect)) break;
+              }
             }
           }
         }
@@ -834,6 +907,10 @@ export function createCapture(
   /** When idle-time capture was first put off for motion (see `IDLE_DEFER_MS`). */
   let deferredAt = -Infinity;
 
+  const EMPTY_ENTRIES: readonly [Element, Mode][] = [];
+  const EMPTY_RECULLS: readonly ScrollerState[] = [];
+  const EMPTY_MOVED: readonly ElementRecord[] = [];
+
   /** Everything pending, in idle time. */
   function idle(): void {
     idleHandle = null;
@@ -850,20 +927,26 @@ export function createCapture(
     deferredAt = -Infinity;
     glass = null;
     frames.begin();
-    settleMovedCulled();
-    const entries = [...dirty];
+    if (movedCulled.size) settleMovedCulled();
+    const entries = dirty.size ? [...dirty] : EMPTY_ENTRIES;
     dirty.clear();
     forced.clear();
     endedPending.clear();
-    const reculls: ScrollerState[] = [];
-    for (const state of frames.scrollers.values()) {
-      if (!state.moved) continue;
-      state.moved = false;
-      if (drift(state) > 0) reculls.push(state);
+    let reculls: ScrollerState[] | null = null;
+    if (anyScrollerMoved) {
+      anyScrollerMoved = false;
+      for (const state of frames.scrollers.values()) {
+        if (!state.moved) continue;
+        state.moved = false;
+        if (drift(state) > 0) (reculls ??= []).push(state);
+      }
     }
-    const moved = [...stickies];
-    stickies.clear();
-    if (entries.length || reculls.length || moved.length) run(entries, reculls, moved);
+    let moved: readonly ElementRecord[] = EMPTY_MOVED;
+    if (stickies.size) {
+      moved = [...stickies];
+      stickies.clear();
+    }
+    if (entries.length || reculls || moved.length) run(entries, reculls ?? EMPTY_RECULLS, moved);
     frames.prune();
     if (send()) host.requestFrame();
   }
@@ -872,65 +955,85 @@ export function createCapture(
     if (destroyed) return;
     glass = null;
     frames.begin();
-    settleMovedCulled();
+    if (movedCulled.size) settleMovedCulled();
     // Values set from script fire no event.
-    for (const record of walker.forms) {
-      const el = record.el;
-      if (!el.isConnected || walker.records.get(el) !== record) {
-        walker.forms.delete(record);
-        continue;
-      }
-      const value =
-        el instanceof HTMLSelectElement
-          ? `${el.selectedIndex}`
-          : (el as HTMLInputElement | HTMLTextAreaElement).value;
-      if (value !== record.value && mark(el, "deep")) {
-        if (underGlass(el)) forced.add(el);
-        schedule();
+    if (walker.forms.size) {
+      for (const record of walker.forms) {
+        const el = record.el;
+        if (!el.isConnected || walker.records.get(el) !== record) {
+          walker.forms.delete(record);
+          continue;
+        }
+        const value =
+          el instanceof HTMLSelectElement
+            ? `${el.selectedIndex}`
+            : (el as HTMLInputElement | HTMLTextAreaElement).value;
+        if (value !== record.value && mark(el, "deep")) {
+          if (underGlass(el)) forced.add(el);
+          schedule();
+        }
       }
     }
     // Animations under glass are captured every frame they run.
     findScripted();
     let animated = false;
-    for (const element of animating) {
-      if (!element.isConnected) {
-        animating.delete(element);
-        continue;
-      }
-      if (!underGlass(element)) continue;
-      const marked = mark(element, "deep");
-      if (marked) {
-        forced.add(marked);
-        animated = true;
+    if (animating.size) {
+      for (const element of animating) {
+        if (!element.isConnected) {
+          animating.delete(element);
+          continue;
+        }
+        if (!underGlass(element)) continue;
+        const marked = mark(element, "deep");
+        if (marked) {
+          forced.add(marked);
+          animated = true;
+        }
       }
     }
-    const entries: [Element, Mode][] = [];
-    for (const [element, mode] of dirty) {
-      if (element === root && !walker.records.has(root)) {
-        entries.push([element, mode]);
-        continue;
+    let entries: [Element, Mode][] | null = null;
+    if (dirty.size) {
+      const rootUnwalked = !walker.records.has(root);
+      for (const [element, mode] of dirty) {
+        if (element === root && rootUnwalked) {
+          (entries ??= []).push([element, mode]);
+          continue;
+        }
+        if (forced.has(element) || underGlass(element)) (entries ??= []).push([element, mode]);
       }
-      if (forced.has(element) || underGlass(element)) entries.push([element, mode]);
-    }
-    for (const [element] of entries) {
-      dirty.delete(element);
-      forced.delete(element);
+      if (entries) {
+        for (let i = 0; i < entries.length; i += 1) {
+          const element = entries[i]![0];
+          dirty.delete(element);
+          forced.delete(element);
+        }
+      }
     }
     endedPending.clear();
-    const reculls: ScrollerState[] = [];
+    let reculls: ScrollerState[] | null = null;
     let later = false;
-    for (const state of frames.scrollers.values()) {
-      if (!state.moved) continue;
-      const level = drift(state);
-      if (level === 2) {
-        state.moved = false;
-        reculls.push(state);
-      } else if (level === 1) later = true;
-      else state.moved = false;
+    if (anyScrollerMoved) {
+      let stillMoved = false;
+      for (const state of frames.scrollers.values()) {
+        if (!state.moved) continue;
+        const level = drift(state);
+        if (level === 2) {
+          state.moved = false;
+          (reculls ??= []).push(state);
+        } else if (level === 1) {
+          later = true;
+          stillMoved = true;
+        } else state.moved = false;
+      }
+      anyScrollerMoved = stillMoved;
     }
-    const moved = [...stickies];
-    stickies.clear();
-    if (entries.length || reculls.length || moved.length) run(entries, reculls, moved);
+    let moved: readonly ElementRecord[] = EMPTY_MOVED;
+    if (stickies.size) {
+      moved = [...stickies];
+      stickies.clear();
+    }
+    if (entries || reculls || moved.length)
+      run(entries ?? EMPTY_ENTRIES, reculls ?? EMPTY_RECULLS, moved);
     if (later || dirty.size) schedule();
     send();
     if (animated) host.requestFrame();

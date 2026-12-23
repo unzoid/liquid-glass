@@ -23,14 +23,26 @@ export function subscribeLight(view: Window, wake: () => void): { light: Light; 
   if (!source) {
     const light: Light = {};
     const wakes = new Set<() => void>();
-    const notify = () => wakes.forEach((w) => w());
+    const notify = () => {
+      for (const w of wakes) w();
+    };
+    const pointerPos = { x: 0, y: 0 };
+    const tiltPos = { x: 0, y: 0 };
+    let lastNotifiedTiltX = NaN;
+    let lastNotifiedTiltY = NaN;
     const move = (event: PointerEvent) => {
       // A finger lights the glass only while it is down.
       if (event.pointerType === "touch" && event.type === "pointermove" && !event.buttons) return;
-      light.pointer = { x: event.clientX, y: event.clientY };
+      const x = event.clientX;
+      const y = event.clientY;
+      if (light.pointer && pointerPos.x === x && pointerPos.y === y) return;
+      pointerPos.x = x;
+      pointerPos.y = y;
+      light.pointer = pointerPos;
       notify();
     };
     const leave = () => {
+      if (light.pointer === undefined) return;
       light.pointer = undefined;
       notify();
     };
@@ -48,7 +60,17 @@ export function subscribeLight(view: Window, wake: () => void): { light: Light; 
       rest ??= { beta: event.beta, gamma: event.gamma };
       rest.beta += (event.beta - rest.beta) * 0.02;
       rest.gamma += (event.gamma - rest.gamma) * 0.02;
-      light.tilt = { x: event.gamma - rest.gamma, y: event.beta - rest.beta };
+      const tx = event.gamma - rest.gamma;
+      const ty = event.beta - rest.beta;
+      tiltPos.x = tx;
+      tiltPos.y = ty;
+      light.tilt = tiltPos;
+      // Pointer overrides tilt; skip waking scenes while pointer is active or device is stationary.
+      if (light.pointer) return;
+      if (Math.abs(tx - lastNotifiedTiltX) <= 0.01 && Math.abs(ty - lastNotifiedTiltY) <= 0.01)
+        return;
+      lastNotifiedTiltX = tx;
+      lastNotifiedTiltY = ty;
       notify();
     };
     const options = { capture: true, passive: true } as const;
@@ -103,12 +125,12 @@ export function lightAngle(light: Light, x: number, y: number): number {
   if (light.pointer) {
     const dx = light.pointer.x - x;
     const dy = light.pointer.y - y;
-    if (Math.hypot(dx, dy) > 1) return Math.atan2(dy, dx);
+    if (dx * dx + dy * dy > 1) return Math.atan2(dy, dx);
   }
   if (light.tilt) {
     const dx = -Math.SQRT1_2 + light.tilt.x / 40;
     const dy = -Math.SQRT1_2 + light.tilt.y / 40;
-    if (Math.hypot(dx, dy) > 0.05) return Math.atan2(dy, dx);
+    if (dx * dx + dy * dy > 0.0025) return Math.atan2(dy, dx);
   }
   return RESTING_ANGLE;
 }

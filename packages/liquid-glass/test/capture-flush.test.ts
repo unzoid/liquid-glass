@@ -595,6 +595,12 @@ test("a surface's own content is recaptured on flush only for glass painted afte
   restyle("rgb(200, 0, 0)");
   expect(patches).toHaveLength(0);
 
+  // A higher surface can reflect the item across a 48 px gap during motion.
+  above.rect = { x: 0, y: 136, width: 100, height: 40 };
+  restyle("rgb(150, 0, 100)");
+  expect(patches).toHaveLength(1);
+  patches.length = 0;
+
   // Glass painted after the popup, over its items, sees them: captured at once.
   above.rect = { x: 0, y: 60, width: 100, height: 40 };
   restyle("rgb(0, 200, 0)");

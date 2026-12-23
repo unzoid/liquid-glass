@@ -140,9 +140,9 @@ export function GlassScene({
     // Created with the options of the latest render; later changes go through `configure`.
     const create = (engine: Engine) => {
       const closest = captureClosest ? root.closest<HTMLElement>(captureClosest) : null;
-      const options = latest.current;
-      created = engine.createGlassScene({ root: captureRoot ?? closest ?? root, ...options });
-      fresh.current = { scene: created, options };
+      const currentOptions = latest.current;
+      created = engine.createGlassScene({ root: captureRoot ?? closest ?? root, ...currentOptions });
+      fresh.current = { scene: created, options: currentOptions };
       setLoaded({ scene: created, engine });
     };
     // Loaded already: the scene and its surfaces come in this commit, before the first paint.

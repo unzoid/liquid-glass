@@ -7,8 +7,12 @@ import { parseColor } from "../core/color";
 import type { BoxShadow, Radii, Rect } from "../protocol";
 
 export const ZERO_RADII: Radii = [0, 0, 0, 0];
+export const ZERO_BORDERS: readonly [number, number, number, number] = [0, 0, 0, 0];
+export const EMPTY_SHADOWS: readonly BoxShadow[] = [];
+const EMPTY_TEXT_SHADOWS: readonly [number, number, number, string][] = [];
 
 export const px = (value: string): number => {
+  if (value === "0px" || value === "") return 0;
   const number = Number.parseFloat(value);
   return Number.isFinite(number) ? number : 0;
 };
@@ -42,20 +46,33 @@ export function splitTop(text: string, separator: "," | " " | "/"): string[] {
   return parts;
 }
 
+const LENGTH = /^(-?[\d.]+(?:e-?\d+)?)(px|%)?$/i;
+
 /** A length or percentage against `basis`; `calc()` and other units resolve to null. */
 export function lengthOf(token: string, basis: number): number | null {
-  const match = /^(-?[\d.]+(?:e-?\d+)?)(px|%)?$/i.exec(token);
+  if (token === "0px" || token === "0" || token === "0%") return 0;
+  if (token === "100%") return basis;
+  if (token === "50%") return basis * 0.5;
+  const match = LENGTH.exec(token);
   if (!match) return null;
   const value = Number.parseFloat(match[1] ?? "");
   if (!Number.isFinite(value)) return null;
   return match[2] === "%" ? (value / 100) * basis : value;
 }
 
-/** One computed corner radius ("8px", "50%", "10px 20px") as horizontal and vertical radii. */
-function corner(value: string, width: number, height: number): [number, number] {
-  if (value === "0px" || value === "") return [0, 0];
-  const [h = "0", v = h] = value.split(" ");
-  return [Math.max(0, lengthOf(h, width) ?? px(h)), Math.max(0, lengthOf(v, height) ?? px(v))];
+/** One computed corner radius ("8px", "50%", "10px 20px") along an axis. */
+function cornerX(value: string, width: number): number {
+  if (value === "0px" || value === "") return 0;
+  const space = value.indexOf(" ");
+  const h = space < 0 ? value : value.slice(0, space);
+  return Math.max(0, lengthOf(h, width) ?? px(h));
+}
+
+function cornerY(value: string, height: number): number {
+  if (value === "0px" || value === "") return 0;
+  const space = value.indexOf(" ");
+  const v = space < 0 ? value : value.slice(space + 1);
+  return Math.max(0, lengthOf(v, height) ?? px(v));
 }
 
 /**
@@ -74,20 +91,41 @@ export function radiiOf(
   const br = style.borderBottomRightRadius;
   const bl = style.borderBottomLeftRadius;
   if (tl === "0px" && tr === "0px" && br === "0px" && bl === "0px") return ZERO_RADII;
-  const a = corner(tl, width, height);
-  const b = corner(tr, width, height);
-  const c = corner(br, width, height);
-  const d = corner(bl, width, height);
+  if (tl === tr && tr === br && br === bl) {
+    const rx = cornerX(tl, width);
+    const ry = cornerY(tl, height);
+    let f = 1;
+    const sumX = rx + rx;
+    if (sumX > width && sumX > 0) f = Math.min(f, width / sumX);
+    const sumY = ry + ry;
+    if (sumY > height && sumY > 0) f = Math.min(f, height / sumY);
+    const r = Math.min(rx, ry) * f * zoom;
+    return [r, r, r, r];
+  }
+  const ax = cornerX(tl, width);
+  const ay = cornerY(tl, height);
+  const bx = cornerX(tr, width);
+  const by = cornerY(tr, height);
+  const cx = cornerX(br, width);
+  const cy = cornerY(br, height);
+  const dx = cornerX(bl, width);
+  const dy = cornerY(bl, height);
   let f = 1;
-  const fit = (sum: number, side: number) => {
-    if (sum > side && sum > 0) f = Math.min(f, side / sum);
-  };
-  fit(a[0] + b[0], width);
-  fit(d[0] + c[0], width);
-  fit(a[1] + d[1], height);
-  fit(b[1] + c[1], height);
-  const r = (pair: [number, number]) => Math.min(pair[0], pair[1]) * f * zoom;
-  return [r(a), r(b), r(c), r(d)];
+  const topSum = ax + bx;
+  if (topSum > width && topSum > 0) f = Math.min(f, width / topSum);
+  const bottomSum = dx + cx;
+  if (bottomSum > width && bottomSum > 0) f = Math.min(f, width / bottomSum);
+  const leftSum = ay + dy;
+  if (leftSum > height && leftSum > 0) f = Math.min(f, height / leftSum);
+  const rightSum = by + cy;
+  if (rightSum > height && rightSum > 0) f = Math.min(f, height / rightSum);
+  const scale = f * zoom;
+  return [
+    Math.min(ax, ay) * scale,
+    Math.min(bx, by) * scale,
+    Math.min(cx, cy) * scale,
+    Math.min(dx, dy) * scale,
+  ];
 }
 
 /** Radii of a box inset by `top/right/bottom/left` (padding box from border box, and so on). */
@@ -98,6 +136,8 @@ export function insetRadii(
   bottom: number,
   left: number,
 ): Radii {
+  if (radii === ZERO_RADII || (top === 0 && right === 0 && bottom === 0 && left === 0))
+    return radii;
   return [
     Math.max(0, radii[0] - Math.max(top, left)),
     Math.max(0, radii[1] - Math.max(top, right)),
@@ -113,6 +153,8 @@ export function insetRect(
   bottom: number,
   left: number,
 ): Rect {
+  if (top === 0 && right === 0 && bottom === 0 && left === 0 && rect.width >= 0 && rect.height >= 0)
+    return rect;
   return {
     x: rect.x + left,
     y: rect.y + top,
@@ -121,37 +163,65 @@ export function insetRect(
   };
 }
 
-const isLength = (token: string) => /^-?[\d.]+(?:e-?\d+)?(px)?$/i.test(token);
+const LENGTH_ONLY = /^-?[\d.]+(?:e-?\d+)?(px)?$/i;
+const isLength = (token: string) => LENGTH_ONLY.test(token);
+
+const SHADOW_CACHE_LIMIT = 512;
+const shadowCache = new Map<string, readonly BoxShadow[]>();
+const textShadowCache = new Map<string, readonly [number, number, number, string][]>();
 
 /** Outer box shadows; `inset` shadows and invisible ones are dropped. */
-export function shadowsOf(value: string, zoom: number): BoxShadow[] {
-  if (value === "none" || value === "") return [];
-  const shadows: BoxShadow[] = [];
-  for (const layer of splitTop(value, ",")) {
-    const tokens = splitTop(layer, " ");
-    if (tokens.includes("inset")) continue;
-    const lengths: number[] = [];
-    let colorText = "";
-    for (const token of tokens) {
-      if (isLength(token)) lengths.push(px(token) * zoom);
-      else colorText = colorText ? `${colorText} ${token}` : token;
+export function shadowsOf(value: string, zoom: number): readonly BoxShadow[] {
+  if (value === "none" || value === "") return EMPTY_SHADOWS;
+  let base = shadowCache.get(value);
+  if (base === undefined) {
+    const parsed: BoxShadow[] = [];
+    for (const layer of splitTop(value, ",")) {
+      const tokens = splitTop(layer, " ");
+      if (tokens.includes("inset")) continue;
+      const lengths: number[] = [];
+      let colorText = "";
+      for (const token of tokens) {
+        if (isLength(token)) lengths.push(px(token));
+        else colorText = colorText ? `${colorText} ${token}` : token;
+      }
+      const color = parseColor(colorText || "currentcolor");
+      if (!color || color[3] <= 0 || lengths.length < 2) continue;
+      parsed.push({
+        x: lengths[0] ?? 0,
+        y: lengths[1] ?? 0,
+        blur: Math.max(0, lengths[2] ?? 0),
+        spread: lengths[3] ?? 0,
+        color,
+      });
     }
-    const color = parseColor(colorText || "currentcolor");
-    if (!color || color[3] <= 0 || lengths.length < 2) continue;
-    shadows.push({
-      x: lengths[0] ?? 0,
-      y: lengths[1] ?? 0,
-      blur: Math.max(0, lengths[2] ?? 0),
-      spread: lengths[3] ?? 0,
-      color,
+    base = parsed.length ? parsed : EMPTY_SHADOWS;
+    if (shadowCache.size >= SHADOW_CACHE_LIMIT) {
+      const oldest = shadowCache.keys().next().value;
+      if (oldest !== undefined) shadowCache.delete(oldest);
+    }
+    shadowCache.set(value, base);
+  }
+  if (zoom === 1 || base.length === 0) return base;
+  const scaled: BoxShadow[] = [];
+  for (let i = 0; i < base.length; i += 1) {
+    const s = base[i]!;
+    scaled.push({
+      x: s.x * zoom,
+      y: s.y * zoom,
+      blur: Math.max(0, s.blur * zoom),
+      spread: s.spread * zoom,
+      color: s.color,
     });
   }
-  return shadows;
+  return scaled;
 }
 
 /** Text shadows for the canvas: [x, y, blur, color], first painted on top. */
-export function textShadowsOf(value: string): [number, number, number, string][] {
-  if (value === "none" || value === "") return [];
+export function textShadowsOf(value: string): readonly [number, number, number, string][] {
+  if (value === "none" || value === "") return EMPTY_TEXT_SHADOWS;
+  const cached = textShadowCache.get(value);
+  if (cached !== undefined) return cached;
   const out: [number, number, number, string][] = [];
   for (const layer of splitTop(value, ",")) {
     const lengths: number[] = [];
@@ -163,8 +233,15 @@ export function textShadowsOf(value: string): [number, number, number, string][]
     const parsed = parseColor(color || "currentcolor");
     if (!parsed || parsed[3] <= 0) continue;
     out.push([lengths[0] ?? 0, lengths[1] ?? 0, Math.max(0, lengths[2] ?? 0), color]);
+    if (out.length === 4) break;
   }
-  return out.slice(0, 4);
+  const result = out.length ? out : EMPTY_TEXT_SHADOWS;
+  if (textShadowCache.size >= SHADOW_CACHE_LIMIT) {
+    const oldest = textShadowCache.keys().next().value;
+    if (oldest !== undefined) textShadowCache.delete(oldest);
+  }
+  textShadowCache.set(value, result);
+  return result;
 }
 
 const MATRIX = /^matrix\(([^,]+),\s*([^,]+),\s*([^,]+),\s*([^,]+),/;

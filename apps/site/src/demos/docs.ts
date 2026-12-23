@@ -51,6 +51,7 @@ export function Root({ children }: { children: React.ReactNode }) {
     noteTitle: "Keeping text readable over photos",
     noteParagraphs: [
       'For a panel with text, start with `material="regular"`. It softens the details behind the panel and adjusts the tint. If you want a photo to stay sharp all the way up to the curved rim, use `material="clear"`.',
+      "A colorful object near a button or panel can light the edge facing it, even across a dark gap. This works automatically when both are in the same `GlassScene`. The `specular` setting controls how highlights follow the pointer or device tilt.",
       'To change how much of the background shows through regular glass, set `tintAmount` on the scene. Choose `"clear"`, `"default"` or `"tinted"`, or pick a value from `0` to `1`.',
       "With `adaptive` enabled, labels switch between dark and light text as the background changes. The CSS below lets you choose the text color for each background.",
     ],

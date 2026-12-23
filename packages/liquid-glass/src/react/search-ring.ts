@@ -22,9 +22,14 @@ export function searchRingPath(width: number, height: number): string {
   ].join(" ");
 }
 
+const ringSize = new WeakMap<SVGSVGElement, { width: number; height: number }>();
+
 export function fitSearchRing(svg: SVGSVGElement, width: number, height: number) {
+  const prev = ringSize.get(svg);
+  if (prev && prev.width === width && prev.height === height && svg.style.clipPath) return;
+  ringSize.set(svg, { width, height });
   const path = searchRingPath(width, height);
-  if (svg.firstElementChild?.getAttribute("d") === path) return;
+  if (svg.firstElementChild?.getAttribute("d") === path && svg.style.clipPath) return;
   // Keep the outside half of each stroke. The glow never washes over the glass.
   svg.style.clipPath = `path(evenodd, "M-12 -12 H${width + 12} V${height + 12} H-12 Z ${path}")`;
   for (const stroke of svg.children) stroke.setAttribute("d", path);

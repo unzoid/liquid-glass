@@ -30,6 +30,7 @@ const UNIT_SCROLL = 4;
 const UNIT_OWNERS = 5;
 const UNIT_CLIPS = 6;
 const UNIT_PAGE = 7;
+const EMPTY_INSTANCE = new Float32Array(INSTANCE_FLOATS);
 
 export interface PaintTarget {
   readonly framebuffer: WebGLFramebuffer;
@@ -149,7 +150,7 @@ export class ItemPainter {
       gl.bindBuffer(gl.ARRAY_BUFFER, this.buffer);
       gl.bufferData(
         gl.ARRAY_BUFFER,
-        data.byteLength ? data : new Float32Array(INSTANCE_FLOATS),
+        data.byteLength ? data : EMPTY_INSTANCE,
         gl.DYNAMIC_DRAW,
       );
       this.clearVaos();

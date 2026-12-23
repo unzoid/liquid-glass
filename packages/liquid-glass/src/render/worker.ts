@@ -252,6 +252,23 @@ function reset(nextEpoch: number): void {
   renderer?.reset();
 }
 
+const presentedEnvelope: {
+  type: "presented";
+  sequence: number;
+  at: number;
+  epoch: number;
+} = {
+  type: "presented",
+  sequence: 0,
+  at: 0,
+  epoch: 0,
+};
+
+function onFrameTimer(): void {
+  timer = undefined;
+  draw();
+}
+
 function schedule(): void {
   if (timer) return;
   const wait = lastDraw + MIN_GAP_MS - performance.now();
@@ -259,10 +276,7 @@ function schedule(): void {
     draw();
     return;
   }
-  timer = setTimeout(() => {
-    timer = undefined;
-    draw();
-  }, wait);
+  timer = setTimeout(onFrameTimer, wait);
 }
 
 function draw(): void {
@@ -274,7 +288,7 @@ function draw(): void {
   let timings: Timings | null = null;
   if (renderer && !renderer.lost) {
     try {
-      timings = renderer.render(frame);
+      timings = renderer.render(frame, telemetry);
     } catch (error) {
       fail(messageOf(error));
     }
@@ -282,13 +296,21 @@ function draw(): void {
   scheduleReadback();
   // Acknowledging a blank frame would hide the CSS body and native labels.
   if (!timings || renderer?.lost) return;
-  post({
-    type: "presented",
-    sequence: frame.sequence,
-    at: performance.timeOrigin + performance.now(),
-    ...(timings.redrawn && { redrawn: timings.redrawn }),
-    epoch,
-  });
+  const at = performance.timeOrigin + performance.now();
+  if (timings.redrawn) {
+    post({
+      type: "presented",
+      sequence: frame.sequence,
+      at,
+      redrawn: timings.redrawn,
+      epoch,
+    });
+  } else {
+    presentedEnvelope.sequence = frame.sequence;
+    presentedEnvelope.at = at;
+    presentedEnvelope.epoch = epoch;
+    post(presentedEnvelope);
+  }
   if (!presentedOnce) {
     presentedOnce = true;
     scheduleWarm(WARM_AFTER_MS);

@@ -65,17 +65,6 @@ export function panelAmount(size: number): number {
   return clamp01((size - 64) / 96);
 }
 
-/** UiUi's clear and regular inner refraction profiles. The worker stores pull
- * relative to the half extent. Zero falloff selects the circular section. */
-function rim(shorter: number, clear: boolean) {
-  return {
-    bezel: Math.min(20, shorter * (clear ? 0.36 : 0.25)),
-    pull: Math.min(clear ? 1.3 : 1, 120 / shorter),
-    falloff: 0,
-    dispersion: clear ? 0.22 : 0,
-  };
-}
-
 /**
  * Regular glass lets none of the sharp backdrop through: mixing it in at the rim read as clear
  * glass around a frosted middle. The material keeps the switch for experiments.
@@ -115,14 +104,20 @@ export function resolveMaterial(options: MaterialOptions): Material {
       kind,
       appearance,
       frost: options.floating ? CLEAR_PANEL_FROST : 0,
-      ...rim(shorter, true),
+      bezel: Math.min(20, shorter * 0.36),
+      pull: Math.min(1.3, 120 / shorter),
+      falloff: 0,
+      dispersion: 0.22,
       sharp: 0,
       rimSharp: 0,
       lift: 0,
       gain: 1,
       curve: 0,
       saturation: 1,
-      ...lighting,
+      shine: lighting.shine,
+      sheen: lighting.sheen,
+      hairline: lighting.hairline,
+      hairlineCap: lighting.hairlineCap,
       tint,
       dim: 0,
       shadow,
@@ -133,30 +128,67 @@ export function resolveMaterial(options: MaterialOptions): Material {
   // face at the clear end, more frost and a stronger face at the tinted end.
   const amount = tintAmountOf(options.tintAmount);
   const face = FACE[appearance];
+  const sharp = SHARP[appearance];
   const t = amount - 0.5;
   const range = 1 - (dark ? 0.3 : 0.5) * t;
   return {
     kind,
     appearance,
     frost: face.frost * (1 + 0.8 * t),
-    ...rim(shorter, false),
-    ...SHARP[appearance],
+    bezel: Math.min(20, shorter * 0.25),
+    pull: Math.min(1, 120 / shorter),
+    falloff: 0,
+    dispersion: 0,
+    sharp: sharp.sharp,
+    rimSharp: sharp.rimSharp,
     lift: dark ? face.lift : clamp01(face.lift * (1 + 0.5 * t)),
     // Scale the whole curve so that increasing tint can't invert the highlights.
     gain: face.gain * range,
     curve: face.curve * range,
     saturation: face.saturation * (1 - 0.4 * t),
-    ...lighting,
     shine: dark ? 0.275 : 0.198,
+    sheen: lighting.sheen,
     hairline: dark ? 0.46 : 0.38,
+    hairlineCap: lighting.hairlineCap,
     tint,
     dim: 0,
     shadow,
   };
 }
 
+const RESTING_SHADOW_CONTROL: BoxShadow = {
+  x: 0,
+  y: 7,
+  blur: 4.4,
+  spread: 0,
+  color: [0, 0, 0, 0.012],
+};
+const RESTING_SHADOW_PANEL: BoxShadow = {
+  x: 0,
+  y: 8,
+  blur: 24,
+  spread: 0,
+  color: [0, 0, 0, 0.06],
+};
+const FLOATING_SHADOW_LIGHT: BoxShadow = {
+  x: 0,
+  y: 8,
+  blur: 48,
+  spread: 0,
+  color: [0, 0, 0, 0.12],
+};
+const FLOATING_SHADOW_DARK: BoxShadow = {
+  x: 0,
+  y: 8,
+  blur: 48,
+  spread: 0,
+  color: [0, 0, 0, 0.18],
+};
+
 /** Controls cast a faint, tight shadow; larger glass a softer, wider one. */
 function restingShadow(panel: number): BoxShadow {
+  if (panel <= 0) return RESTING_SHADOW_CONTROL;
+  if (panel >= 1) return RESTING_SHADOW_PANEL;
   const sigma = lerp(2.2, 12, panel);
   return {
     x: 0,
@@ -179,7 +211,7 @@ function mixShadow(a: BoxShadow, b: BoxShadow, t: number): BoxShadow {
 
 /** An open panel's shadow. */
 function floatingShadow(dark: boolean): BoxShadow {
-  return { x: 0, y: 8, blur: 48, spread: 0, color: [0, 0, 0, dark ? 0.18 : 0.12] };
+  return dark ? FLOATING_SHADOW_DARK : FLOATING_SHADOW_LIGHT;
 }
 
 /**

@@ -10,10 +10,11 @@
  */
 
 import { parseColor, TRANSPARENT } from "../core/color";
-import type { BoxShadow, Radii, Rect, Rgba } from "../protocol";
+import type { Radii, Rect, Rgba } from "../protocol";
 import { backgroundOf } from "./paint";
 import type { BitmapStore } from "./bitmaps";
 import {
+  EMPTY_SHADOWS,
   expand,
   insetRadii,
   insetRect,
@@ -24,6 +25,7 @@ import {
   scaleOf,
   shadowsOf,
   shift,
+  ZERO_BORDERS,
   ZERO_RADII,
 } from "./css";
 import { FIXED, type Frames, VIEWPORT } from "./frames";
@@ -40,9 +42,11 @@ import {
 } from "./media";
 import { rasteriseSvg, svgMarkup } from "./svg";
 import {
+  codePointCount,
   drawRun,
   drawTextSheet,
   hasVisibleText,
+  isSpaceCode,
   layoutRun,
   lineStarts,
   linesOf,
@@ -76,6 +80,8 @@ import type {
 
 export interface WalkHost {
   surfaceOf(element: Element): { id: number; labelsInGlass: boolean; body: boolean } | null;
+  /** Every glass surface element, so `labelsInGlass` hosts can be pre-lifted before reading DOM. */
+  surfaces?(): Iterable<Element>;
   /** The live frames of an element added with addSource (grabbed at `size` px), or null. */
   sourceOf(element: Element, size: { width: number; height: number }): Resource | null;
   /** Something an element draws finished loading: capture it again. */
@@ -112,7 +118,59 @@ const SKIP = new Set([
 
 const NO_INPUT_TEXT = new Set(["checkbox", "radio", "range", "color", "file", "hidden", "image"]);
 const BUTTON_TYPES = new Set(["button", "submit", "reset"]);
+const NON_REPLACED_HTML = new Set([
+  "DIV",
+  "SPAN",
+  "P",
+  "A",
+  "LI",
+  "UL",
+  "OL",
+  "SECTION",
+  "ARTICLE",
+  "HEADER",
+  "FOOTER",
+  "NAV",
+  "MAIN",
+  "ASIDE",
+  "H1",
+  "H2",
+  "H3",
+  "H4",
+  "H5",
+  "H6",
+  "BUTTON",
+  "LABEL",
+  "STRONG",
+  "EM",
+  "B",
+  "I",
+  "SMALL",
+  "FORM",
+  "TABLE",
+  "THEAD",
+  "TBODY",
+  "TFOOT",
+  "TR",
+  "TD",
+  "TH",
+  "FIGURE",
+  "FIGCAPTION",
+  "DL",
+  "DT",
+  "DD",
+  "PRE",
+  "CODE",
+  "BLOCKQUOTE",
+  "HR",
+  "BODY",
+  "HTML",
+]);
 const PLACEHOLDER: Rgba = [0.5, 0.5, 0.5, 0.18];
+const FIXED_FRAME: Frame = { scroller: FIXED, clip: 0 };
+const EMPTY_DECORATIONS: readonly Decoration[] = [];
+const ZERO_RECT: Rect = { x: 0, y: 0, width: 0, height: 0 };
+const isCssSet = (value: string | undefined): boolean => !!value && value !== "none";
 /** Clip rects for an axis that does not clip. */
 const HUGE = 1e7;
 const LABELS = "data-lg-labels";
@@ -175,35 +233,44 @@ function matches(element: Element, selector: string): boolean {
 }
 
 function sameWalk(a: Walk, b: Walk): boolean {
+  if (a === b) return true;
+  if (
+    a.owner !== b.owner ||
+    a.flow.scroller !== b.flow.scroller ||
+    a.flow.clip !== b.flow.clip ||
+    a.abs.scroller !== b.abs.scroller ||
+    a.abs.clip !== b.abs.clip ||
+    a.fixed.scroller !== b.fixed.scroller ||
+    a.fixed.clip !== b.fixed.clip ||
+    Math.abs(a.opacity - b.opacity) >= 1e-4 ||
+    Math.abs(a.zoom - b.zoom) >= 1e-4 ||
+    a.flexItem !== b.flexItem
+  ) {
+    return false;
+  }
+  if (a.decorations !== b.decorations) {
+    if (a.decorations.length !== b.decorations.length) return false;
+    for (let i = 0; i < a.decorations.length; i += 1) {
+      const d = a.decorations[i]!;
+      const e = b.decorations[i]!;
+      if (
+        d.underline !== e.underline ||
+        d.overline !== e.overline ||
+        d.lineThrough !== e.lineThrough ||
+        d.color !== e.color ||
+        d.thickness !== e.thickness ||
+        d.offset !== e.offset
+      ) {
+        return false;
+      }
+    }
+  }
   return (
-    a.owner === b.owner &&
-    a.flow.scroller === b.flow.scroller &&
-    a.flow.clip === b.flow.clip &&
-    a.abs.scroller === b.abs.scroller &&
-    a.abs.clip === b.abs.clip &&
-    a.fixed.scroller === b.fixed.scroller &&
-    a.fixed.clip === b.fixed.clip &&
-    Math.abs(a.opacity - b.opacity) < 1e-4 &&
-    Math.abs(a.zoom - b.zoom) < 1e-4 &&
-    a.flexItem === b.flexItem &&
-    a.decorations.length === b.decorations.length &&
-    a.decorations.every((d, i) => {
-      const e = b.decorations[i];
-      return (
-        !!e &&
-        d.underline === e.underline &&
-        d.overline === e.overline &&
-        d.lineThrough === e.lineThrough &&
-        d.color === e.color &&
-        d.thickness === e.thickness &&
-        d.offset === e.offset
-      );
-    }) &&
-    (a.ellipsis === b.ellipsis ||
-      (!!a.ellipsis &&
-        !!b.ellipsis &&
-        a.ellipsis.left === b.ellipsis.left &&
-        a.ellipsis.right === b.ellipsis.right))
+    a.ellipsis === b.ellipsis ||
+    (!!a.ellipsis &&
+      !!b.ellipsis &&
+      a.ellipsis.left === b.ellipsis.left &&
+      a.ellipsis.right === b.ellipsis.right)
   );
 }
 
@@ -213,10 +280,10 @@ export function rootWalk(): Walk {
     owner: 0,
     flow: frame,
     abs: frame,
-    fixed: { scroller: FIXED, clip: 0 },
+    fixed: FIXED_FRAME,
     opacity: 1,
     zoom: 1,
-    decorations: [],
+    decorations: EMPTY_DECORATIONS,
     ellipsis: null,
     flexItem: false,
   };
@@ -245,6 +312,8 @@ export class Walker {
   private readonly range = document.createRange();
   private lifted: { host: Element; attribute: string }[] = [];
   private snapshots = new WeakMap<Element, number>();
+  private currentRadii: Radii | null = null;
+  private readonly draftBase = { owner: 0, scroller: 0, clip: 0, opacity: 1 };
   dpr = 1;
   /** Prefix of text-run cache keys; bumped when fonts load so stale runs are not reused. */
   epoch = 0;
@@ -256,6 +325,12 @@ export class Walker {
     private readonly ledger: Ledger,
     private readonly host: WalkHost,
   ) {}
+
+  /** Invalidate cached text sheets when DPR or loaded fonts change. */
+  bumpEpoch(): void {
+    this.epoch += 1;
+    this.textCache.clear();
+  }
 
   // -------------------------------------------------------------------------------------------
   // Passes
@@ -280,12 +355,26 @@ export class Walker {
         innerHeight / 4,
       );
     }
+    // Pre-register and lift all `labelsInGlass` surfaces before any DOM style/layout reads so
+    // initial walks and newly mounted controls don't interleave writes and reads mid-walk.
+    if (this.host.surfaces) {
+      for (const surface of this.host.surfaces()) {
+        if (!surface.isConnected || this.labelHosts.has(surface)) continue;
+        if (this.host.surfaceOf(surface)?.labelsInGlass) this.labelHosts.add(surface);
+      }
+    }
     for (const host of this.labelHosts) {
       if (!host.isConnected) {
         this.labelHosts.delete(host);
         continue;
       }
-      if (targets.some((target) => host.contains(target) || target.contains(host))) this.lift(host);
+      for (let i = 0; i < targets.length; i += 1) {
+        const target = targets[i]!;
+        if (host.contains(target) || target.contains(host)) {
+          this.lift(host);
+          break;
+        }
+      }
     }
   }
 
@@ -309,10 +398,17 @@ export class Walker {
     const singles: PendingTextGroup[] = [];
     const sheetable: PendingTextGroup[] = [];
     for (const group of this.pendingText.values()) {
-      const live = group.waiters.filter((w) => w.draft.res === PENDING_RESOURCE);
-      if (!live.length) continue;
-      group.waiters.length = 0;
-      for (const w of live) group.waiters.push(w);
+      const waiters = group.waiters;
+      let write = 0;
+      for (let i = 0; i < waiters.length; i += 1) {
+        const w = waiters[i]!;
+        if (w.draft.res === PENDING_RESOURCE) {
+          if (write !== i) waiters[write] = w;
+          write += 1;
+        }
+      }
+      waiters.length = write;
+      if (write === 0) continue;
       if (group.layout.pixelWidth <= SHEET_MAX_W && group.layout.pixelHeight <= SHEET_MAX_H) {
         sheetable.push(group);
       } else {
@@ -340,16 +436,10 @@ export class Walker {
 
     if (sheetable.length) {
       sheetable.sort((a, b) => b.layout.pixelHeight - a.layout.pixelHeight);
-      type Placed = { readonly group: PendingTextGroup; readonly x: number; readonly y: number };
+      type Placed = SheetRun & { readonly group: PendingTextGroup };
       const flushSheet = (placed: Placed[], width: number, height: number) => {
         if (!placed.length) return;
-        const entries: SheetRun[] = placed.map(({ group, x, y }) => ({
-          run: group.run,
-          layout: group.layout,
-          x,
-          y,
-        }));
-        const image = drawTextSheet(entries, width, height);
+        const image = drawTextSheet(placed, width, height);
         if (!image) {
           for (const { group } of placed) this.discardPending(group);
           return;
@@ -392,7 +482,7 @@ export class Walker {
           shelfHeight = 0;
           usedWidth = 0;
         }
-        placed.push({ group, x: cursorX, y: cursorY });
+        placed.push({ group, run: group.run, layout: group.layout, x: cursorX, y: cursorY });
         cursorX += w + SHEET_GAP;
         if (cursorX - SHEET_GAP > usedWidth) usedWidth = cursorX - SHEET_GAP;
         if (h > shelfHeight) shelfHeight = h;
@@ -457,16 +547,13 @@ export class Walker {
   walk(el: Element, input: Walk, parent: ElementRecord | null, deep: boolean): ElementRecord {
     let record = this.records.get(el);
     const isNew = !record;
-    const previous = record ? record.children : [];
+    const previous = record ? record.children : null;
     const prevState = record?.state;
     const prevLayered = record?.layered;
     const prevContext = record?.context;
     const prevZ = record?.z;
     const prevTop = record?.top;
-    const prevDraftKeys = record ? record.drafts.map((d) => d.key) : null;
-    const prevTextKeys = record
-      ? record.children.map((c) => (c.kind === "text" ? c.drafts.map((d) => d.key) : null))
-      : null;
+    const prevDrafts = record ? record.drafts : null;
     if (record) {
       this.retireOwn(record);
       record.parent = parent;
@@ -478,7 +565,7 @@ export class Walker {
         parent,
         input,
         state: "hidden",
-        rect: { x: 0, y: 0, width: 0, height: 0 },
+        rect: ZERO_RECT,
         boxScroller: VIEWPORT,
         drafts: [],
         children: [],
@@ -504,26 +591,50 @@ export class Walker {
     record.clip = 0;
     record.value = null;
     this.fill(record, deep);
-    if (previous.length) {
-      const kept = new Set<ElementRecord | TextRecord>(record.children);
-      for (const child of previous) {
-        if (kept.has(child)) continue;
-        if (child.kind === "element" && child.parent !== record) continue; // moved elsewhere
-        this.drop(child);
-      }
-    }
-    if (
+
+    // Compare structural keys before `drop()` clears dropped TextRecord draft lists.
+    const structural =
       isNew ||
       prevState !== record.state ||
       prevLayered !== record.layered ||
       prevContext !== record.context ||
       prevZ !== record.z ||
       prevTop !== record.top ||
-      !sameDraftKeys(prevDraftKeys!, record.drafts) ||
-      !sameChildren(previous, prevTextKeys!, record.children)
-    ) {
-      this.ledger.markStructural();
+      !sameDrafts(prevDrafts!, record.drafts) ||
+      !sameChildren(previous!, record.children);
+
+    if (previous && previous.length) {
+      const next = record.children;
+      if (next.length === 0) {
+        for (let i = 0; i < previous.length; i += 1) {
+          const child = previous[i]!;
+          if (child.kind === "element" && child.parent !== record) continue;
+          this.drop(child);
+        }
+      } else if (!structural) {
+        // Every element child is identical in place; only old TextRecord wrappers need retiring.
+        for (let i = 0; i < previous.length; i += 1) {
+          const child = previous[i]!;
+          if (child.kind === "text") this.drop(child);
+        }
+      } else if (next.length <= 8) {
+        for (let i = 0; i < previous.length; i += 1) {
+          const child = previous[i]!;
+          if (next.includes(child)) continue;
+          if (child.kind === "element" && child.parent !== record) continue;
+          this.drop(child);
+        }
+      } else {
+        const kept = new Set<ElementRecord | TextRecord>(next);
+        for (let i = 0; i < previous.length; i += 1) {
+          const child = previous[i]!;
+          if (kept.has(child)) continue;
+          if (child.kind === "element" && child.parent !== record) continue;
+          this.drop(child);
+        }
+      }
     }
+    if (structural) this.ledger.markStructural();
     return record;
   }
 
@@ -618,6 +729,10 @@ export class Walker {
   // One element
   // -------------------------------------------------------------------------------------------
 
+  private radiiFor(style: CSSStyleDeclaration, rect: Rect, zoom: number): Radii {
+    return (this.currentRadii ??= radiiOf(style, rect.width / zoom, rect.height / zoom, zoom));
+  }
+
   private fill(record: ElementRecord, deep: boolean): void {
     const el = record.el;
     const input = record.input;
@@ -630,7 +745,7 @@ export class Walker {
     const display = style.display;
     if (display === "none") {
       record.state = "hidden";
-      record.rect = { x: 0, y: 0, width: 0, height: 0 };
+      record.rect = ZERO_RECT;
       return;
     }
     const position = style.position;
@@ -639,7 +754,7 @@ export class Walker {
       (tag === "DIALOG" && matches(el, ":modal")) ||
       (el.hasAttribute("popover") && matches(el, ":popover-open"));
     const frame: Frame = record.top
-      ? { scroller: FIXED, clip: 0 }
+      ? FIXED_FRAME
       : position === "absolute"
         ? input.abs
         : position === "fixed"
@@ -655,7 +770,8 @@ export class Walker {
       return;
     }
     const visibility = style.visibility;
-    const opacity = Number.parseFloat(style.opacity);
+    const opacityStr = style.opacity;
+    const opacity = opacityStr === "1" ? 1 : Number.parseFloat(opacityStr);
     if (visibility !== "visible" || style.contentVisibility === "hidden" || !(opacity > 0)) {
       record.state = "hidden";
       return;
@@ -664,15 +780,18 @@ export class Walker {
 
     const transform = style.transform;
     const scale = style.scale;
-    const rotate = style.rotate;
-    const translate = style.translate;
     const zoom = input.zoom * scaleOf(transform, scale, style.zoom);
     const positioned = position !== "static";
-    const zText = style.zIndex;
-    const zIndex =
-      (positioned || input.flexItem) && zText !== "auto" ? Number.parseInt(zText, 10) || 0 : null;
-    const set = (value: string | undefined) => !!value && value !== "none";
-    const transformed = transform !== "none" || set(scale) || set(rotate) || set(translate);
+    let zIndex: number | null = null;
+    if (positioned || input.flexItem) {
+      const zText = style.zIndex;
+      if (zText !== "auto") zIndex = Number.parseInt(zText, 10) || 0;
+    }
+    const transformed =
+      transform !== "none" ||
+      isCssSet(scale) ||
+      isCssSet(style.rotate) ||
+      isCssSet(style.translate);
     const filter = style.filter;
     const contain = style.contain;
     const paintContained = contain !== "none" && /paint|strict|content|layout/.test(contain);
@@ -691,31 +810,34 @@ export class Walker {
     record.z = zIndex ?? 0;
     if (position === "sticky") this.frames.scrollers.get(frame.scroller)?.sticky.add(record);
 
-    const alpha = input.opacity * opacity;
-    const base = { owner: input.owner, scroller: frame.scroller, clip: frame.clip, opacity: alpha };
-    const borders: [number, number, number, number] = [
-      px(style.borderTopWidth) * zoom,
-      px(style.borderRightWidth) * zoom,
-      px(style.borderBottomWidth) * zoom,
-      px(style.borderLeftWidth) * zoom,
-    ];
-    let radii: Radii | null = null;
-    const radiiNow = (): Radii =>
-      (radii ??= radiiOf(style, rect.width / zoom, rect.height / zoom, zoom));
+    const combinedOpacity = input.opacity * opacity;
+    const base = this.draftBase;
+    base.owner = input.owner;
+    base.scroller = frame.scroller;
+    base.clip = frame.clip;
+    base.opacity = combinedOpacity;
+    const bt = style.borderTopWidth;
+    const br = style.borderRightWidth;
+    const bb = style.borderBottomWidth;
+    const bl = style.borderLeftWidth;
+    const borders: readonly [number, number, number, number] =
+      bt === "0px" && br === "0px" && bb === "0px" && bl === "0px"
+        ? ZERO_BORDERS
+        : [px(bt) * zoom, px(br) * zoom, px(bb) * zoom, px(bl) * zoom];
+    this.currentRadii = null;
 
     const root = el === document.documentElement || el === document.body;
     // A surface that draws its own glass body must not paint its CSS fallback fill into the
     // page backdrop behind itself.
     if (!surface?.body) {
-      this.box(record, style, rect, borders, base, display, zoom, radiiNow, root);
+      this.box(record, style, rect, borders, base, display, zoom, root);
       const image = style.backgroundImage;
-      if (image !== "none" && !root)
-        this.background(record, style, image, rect, borders, base, zoom, radiiNow);
+      if (image !== "none" && !root) this.background(record, style, image, rect, borders, base, zoom);
     }
     const childOwner = surface ? surface.id : input.owner;
     if (display === "list-item")
       this.marker(record, style, rect, borders, { ...base, owner: childOwner }, zoom);
-    const replaced = this.content(record, style, tag, rect, borders, base, zoom, radiiNow);
+    const replaced = this.content(record, style, tag, rect, borders, base, zoom);
     if (replaced) return;
 
     // What the children inherit.
@@ -736,10 +858,16 @@ export class Walker {
         frame.clip,
         frame.scroller,
         clipRect,
-        insetRadii(radiiNow(), borders[0], borders[1], borders[2], borders[3]),
+        insetRadii(
+          this.radiiFor(style, rect, zoom),
+          borders[0],
+          borders[1],
+          borders[2],
+          borders[3],
+        ),
       );
       record.clip = clip;
-      const scrollable = /^(auto|scroll)$/.test(ox) || /^(auto|scroll)$/.test(oy);
+      const scrollable = ox === "auto" || ox === "scroll" || oy === "auto" || oy === "scroll";
       const scrolled =
         (ox === "hidden" || oy === "hidden") &&
         (el.scrollTop !== 0 || el.scrollLeft !== 0 || !!this.frames.scrollerFor(el));
@@ -772,34 +900,51 @@ export class Walker {
       }
     }
 
+    const shadowRoot = el.shadowRoot;
+    if (!shadowRoot && el.childNodes.length === 0 && tag !== "SLOT" && tag !== "slot") return;
+
     const line = style.textDecorationLine;
     const atomic = display.startsWith("inline-") || position === "absolute" || position === "fixed";
-    let decorations = atomic ? [] : input.decorations;
+    let decorations = atomic ? EMPTY_DECORATIONS : input.decorations;
     if (line && line !== "none") {
+      const thicknessRaw = style.textDecorationThickness;
+      const offsetRaw = style.textUnderlineOffset;
       const decoration: Decoration = {
         underline: line.includes("underline"),
         overline: line.includes("overline"),
         lineThrough: line.includes("line-through"),
         color: style.textDecorationColor,
-        thickness: style.textDecorationThickness.endsWith("px")
-          ? px(style.textDecorationThickness)
-          : 0,
-        offset: style.textUnderlineOffset.endsWith("px") ? px(style.textUnderlineOffset) : 0,
+        thickness: thicknessRaw.endsWith("px") ? px(thicknessRaw) : 0,
+        offset: offsetRaw.endsWith("px") ? px(offsetRaw) : 0,
       };
-      decorations = [...decorations, decoration];
+      decorations = decorations.length ? [...decorations, decoration] : [decoration];
     }
-    const childInput: Walk = {
-      owner: childOwner,
-      flow: inner,
-      abs: positioned || record.top ? inner : input.abs,
-      fixed: transformed || filter !== "none" || paintContained || record.top ? inner : input.fixed,
-      opacity: alpha,
-      zoom,
-      decorations,
-      ellipsis,
-      flexItem: /flex|grid/.test(display),
-    };
-    if (el.shadowRoot) this.host.shadow(el.shadowRoot);
+    const abs = positioned || record.top ? inner : input.abs;
+    const fixed = transformed || filter !== "none" || paintContained || record.top ? inner : input.fixed;
+    const flexItem = display.includes("flex") || display.includes("grid");
+    const childInput: Walk =
+      childOwner === input.owner &&
+      inner === input.flow &&
+      abs === input.abs &&
+      fixed === input.fixed &&
+      combinedOpacity === input.opacity &&
+      zoom === input.zoom &&
+      decorations === input.decorations &&
+      ellipsis === input.ellipsis &&
+      flexItem === input.flexItem
+        ? input
+        : {
+            owner: childOwner,
+            flow: inner,
+            abs,
+            fixed,
+            opacity: combinedOpacity,
+            zoom,
+            decorations,
+            ellipsis,
+            flexItem,
+          };
+    if (shadowRoot) this.host.shadow(shadowRoot);
     this.children(record, style, childInput, deep);
   }
 
@@ -811,14 +956,18 @@ export class Walker {
   ): void {
     const nodes = childNodesOf(record.el);
     let textStyle: TextStyle | null | undefined;
+    let textDpr = 0;
     for (let index = 0; index < nodes.length; index += 1) {
       const node = nodes[index];
       if (!node) continue;
       if (isText(node)) {
         if (!hasVisibleText(node.data)) continue;
-        if (textStyle === undefined) textStyle = textStyleOf(style, input.decorations);
+        if (textStyle === undefined) {
+          textStyle = textStyleOf(style, input.decorations);
+          if (textStyle) textDpr = this.labelDpr(record.el, input.owner);
+        }
         if (!textStyle) continue;
-        record.children.push(this.text(node, textStyle, input));
+        record.children.push(this.text(node, textStyle, input, textDpr));
         continue;
       }
       if (!isElement(node)) continue;
@@ -846,55 +995,58 @@ export class Walker {
     record: ElementRecord,
     style: CSSStyleDeclaration,
     rect: Rect,
-    borders: [number, number, number, number],
+    borders: readonly [number, number, number, number],
     base: { owner: number; scroller: number; clip: number; opacity: number },
     display: string,
     zoom: number,
-    radii: () => Radii,
     root: boolean,
   ): void {
-    const fill = parseColor(style.backgroundColor) ?? TRANSPARENT;
+    const bg = style.backgroundColor;
+    const fill =
+      bg === "rgba(0, 0, 0, 0)" || bg === "transparent"
+        ? TRANSPARENT
+        : (parseColor(bg) ?? TRANSPARENT);
     let borderColor: Rgba = TRANSPARENT;
-    for (let side = 0; side < 4; side += 1) {
-      if ((borders[side] ?? 0) <= 0) continue;
-      const raw =
-        side === 0
-          ? style.borderTopColor
-          : side === 1
-            ? style.borderRightColor
-            : side === 2
-              ? style.borderBottomColor
-              : style.borderLeftColor;
-      borderColor = parseColor(raw) ?? TRANSPARENT;
-      break;
+    if (borders !== ZERO_BORDERS) {
+      for (let side = 0; side < 4; side += 1) {
+        if ((borders[side] ?? 0) <= 0) continue;
+        const raw =
+          side === 0
+            ? style.borderTopColor
+            : side === 1
+              ? style.borderRightColor
+              : side === 2
+                ? style.borderBottomColor
+                : style.borderLeftColor;
+        borderColor = parseColor(raw) ?? TRANSPARENT;
+        break;
+      }
     }
     const bordered = borderColor[3] > 0;
-    const shadows: BoxShadow[] = root ? [] : shadowsOf(style.boxShadow, zoom);
+    const shadows = root ? EMPTY_SHADOWS : shadowsOf(style.boxShadow, zoom);
     if (fill[3] <= 0 && !bordered && !shadows.length) return;
-    const make = (key: number, r: Rect, rr: Radii): Draft => ({
-      kind: "box",
-      key,
-      ...base,
-      order: Number.NaN,
-      rect: r,
-      radii: rr,
-      fill,
-      border: bordered ? borders : [0, 0, 0, 0],
-      borderColor,
-      shadows,
-    });
+    const borderWidths = bordered ? borders : ZERO_BORDERS;
     if (root) {
       // The root background paints the whole canvas, which does not scroll.
       if (fill[3] <= 0) return;
-      const draft = make(
-        this.key(record.el, PART_BOX),
-        { x: 0, y: 0, width: innerWidth, height: innerHeight },
-        ZERO_RADII,
+      this.adopt(
+        {
+          kind: "box",
+          key: this.key(record.el, PART_BOX),
+          owner: base.owner,
+          scroller: FIXED,
+          clip: 0,
+          opacity: base.opacity,
+          order: Number.NaN,
+          rect: { x: 0, y: 0, width: innerWidth, height: innerHeight },
+          radii: ZERO_RADII,
+          fill,
+          border: ZERO_BORDERS,
+          borderColor,
+          shadows,
+        },
+        record,
       );
-      draft.scroller = FIXED;
-      draft.clip = 0;
-      if (draft.kind === "box") draft.border = [0, 0, 0, 0];
-      this.adopt(draft, record);
       return;
     }
     if (display === "inline") {
@@ -905,11 +1057,21 @@ export class Walker {
           if (!fragment || fragment.width <= 0 || fragment.height <= 0) continue;
           const r = this.frames.normalise(fragment, base.scroller);
           this.adopt(
-            make(
-              this.key(record.el, partFragment(index)),
-              r,
-              radiiOf(style, r.width / zoom, r.height / zoom, zoom),
-            ),
+            {
+              kind: "box",
+              key: this.key(record.el, partFragment(index)),
+              owner: base.owner,
+              scroller: base.scroller,
+              clip: base.clip,
+              opacity: base.opacity,
+              order: Number.NaN,
+              rect: r,
+              radii: radiiOf(style, r.width / zoom, r.height / zoom, zoom),
+              fill,
+              border: borderWidths,
+              borderColor,
+              shadows,
+            },
             record,
           );
         }
@@ -917,7 +1079,24 @@ export class Walker {
       }
     }
     if (rect.width <= 0 || rect.height <= 0) return;
-    this.adopt(make(this.key(record.el, PART_BOX), rect, radii()), record);
+    this.adopt(
+      {
+        kind: "box",
+        key: this.key(record.el, PART_BOX),
+        owner: base.owner,
+        scroller: base.scroller,
+        clip: base.clip,
+        opacity: base.opacity,
+        order: Number.NaN,
+        rect,
+        radii: this.radiiFor(style, rect, zoom),
+        fill,
+        border: borderWidths,
+        borderColor,
+        shadows,
+      },
+      record,
+    );
   }
 
   private background(
@@ -925,10 +1104,9 @@ export class Walker {
     style: CSSStyleDeclaration,
     image: string,
     rect: Rect,
-    borders: [number, number, number, number],
+    borders: readonly [number, number, number, number],
     base: { owner: number; scroller: number; clip: number; opacity: number },
     zoom: number,
-    radii: () => Radii,
   ): void {
     if (rect.width <= 0 || rect.height <= 0) return;
     const background = backgroundOf(
@@ -950,7 +1128,13 @@ export class Walker {
       resource = this.store.putSync(background.key, bitmap);
     }
     this.adopt(
-      this.bitmap(this.key(record.el, PART_BACKGROUND), base, rect, radii(), resource),
+      this.bitmap(
+        this.key(record.el, PART_BACKGROUND),
+        base,
+        rect,
+        this.radiiFor(style, rect, zoom),
+        resource,
+      ),
       record,
     );
   }
@@ -979,7 +1163,7 @@ export class Walker {
   // Text
   // -------------------------------------------------------------------------------------------
 
-  private text(node: Text, style: TextStyle, input: Walk): TextRecord {
+  private text(node: Text, style: TextStyle, input: Walk, dpr: number): TextRecord {
     const frame = input.flow;
     const record: TextRecord = {
       kind: "text",
@@ -998,6 +1182,60 @@ export class Walker {
       frame.clip && this.frames.clipScroller(frame.clip) === frame.scroller
         ? this.frames.clipRect(frame.clip)
         : null;
+    const ws = style.whiteSpace;
+    const collapse = ws !== "pre" && ws !== "pre-wrap" && ws !== "break-spaces";
+    const base = {
+      owner: input.owner,
+      scroller: frame.scroller,
+      clip: frame.clip,
+      opacity: input.opacity,
+    };
+    const data = node.data;
+
+    // Fast path for single-line text nodes (most UI labels, buttons, headings): no boxes/needed/starts arrays.
+    if (lines.length === 1) {
+      const line = lines[0]!;
+      let box: Rect = {
+        x: line.left + chain.x,
+        y: line.top + chain.y,
+        width: line.right - line.left,
+        height: line.bottom - line.top,
+      };
+      if ((cull && !intersects(box, cull)) || (clip && !intersects(box, clip))) {
+        if (cull) record.covered = { top: cull.y, bottom: cull.y + cull.height };
+        return record;
+      }
+      const keepLeading =
+        collapse && data.length > 0 && isSpaceCode(data.charCodeAt(0)) && spaceRendered(range, node, 0);
+      let text = lineText(data, style, keepLeading, true);
+      if (!text) return record;
+      const ellipsis = input.ellipsis;
+      if (ellipsis && ellipsis.scroller === frame.scroller) {
+        if (style.direction === "ltr" && box.x + box.width > ellipsis.right + 0.5) {
+          const width = Math.max(0, ellipsis.right - box.x);
+          text = truncate(text, style, width / input.zoom);
+          box = { x: box.x, y: box.y, width, height: box.height };
+        } else if (style.direction === "rtl" && box.x < ellipsis.left - 0.5) {
+          const width = Math.max(0, box.x + box.width - ellipsis.left);
+          text = truncate(text, style, width / input.zoom);
+          box = { x: ellipsis.left, y: box.y, width, height: box.height };
+        }
+      }
+      const draft = this.run(
+        this.key(node, 0),
+        text,
+        style,
+        box,
+        input.zoom,
+        base,
+        false,
+        record,
+        dpr,
+      );
+      if (draft) this.adopt(draft, record);
+      return record;
+    }
+
     const boxes: Rect[] = [];
     const needed: number[] = [];
     for (let index = 0; index < lines.length; index += 1) {
@@ -1015,25 +1253,15 @@ export class Walker {
     if (needed.length < lines.length && cull)
       record.covered = { top: cull.y, bottom: cull.y + cull.height };
     if (!needed.length) return record;
-    const data = node.data;
-    const starts =
-      lines.length === 1
-        ? [0, data.length]
-        : lineStarts(range, node, lines, needed, style.whiteSpace);
-    const collapse = !/^(pre|pre-wrap|break-spaces)$/.test(style.whiteSpace);
-    const base = {
-      owner: input.owner,
-      scroller: frame.scroller,
-      clip: frame.clip,
-      opacity: input.opacity,
-    };
+    const starts = lineStarts(range, node, lines, needed, ws);
     for (const index of needed) {
       const start = starts[index] ?? -1;
       const end = starts[index + 1] ?? -1;
       let box = boxes[index];
       if (start < 0 || end <= start || !box) continue;
       const raw = data.slice(start, end);
-      const keepLeading = collapse && /^\s/.test(raw) && spaceRendered(range, node, start);
+      const keepLeading =
+        collapse && raw.length > 0 && isSpaceCode(raw.charCodeAt(0)) && spaceRendered(range, node, start);
       let text = lineText(raw, style, keepLeading, index === lines.length - 1);
       if (!text) continue;
       const ellipsis = input.ellipsis;
@@ -1058,7 +1286,7 @@ export class Walker {
         base,
         fill,
         record,
-        this.labelDpr(node.parentElement, base.owner),
+        dpr,
       );
       if (draft) this.adopt(draft, record);
     }
@@ -1122,7 +1350,7 @@ export class Walker {
       runRect(box, zoom, dpr, layout.meta, size),
       ZERO_RADII,
       PENDING_RESOURCE,
-      { x: 0, y: 0, width: layout.pixelWidth, height: layout.pixelHeight },
+      ZERO_RECT,
     );
     let group = this.pendingText.get(cacheKey);
     if (!group) {
@@ -1138,7 +1366,7 @@ export class Walker {
     record: ElementRecord,
     style: CSSStyleDeclaration,
     rect: Rect,
-    borders: [number, number, number, number],
+    borders: readonly [number, number, number, number],
     base: { owner: number; scroller: number; clip: number; opacity: number },
     zoom: number,
   ): void {
@@ -1194,9 +1422,9 @@ export class Walker {
           rect: { x, y, width: d, height: d },
           radii: type === "square" ? ZERO_RADII : [d / 2, d / 2, d / 2, d / 2],
           fill: ring ? TRANSPARENT : color,
-          border: ring ? [line, line, line, line] : [0, 0, 0, 0],
+          border: ring ? [line, line, line, line] : ZERO_BORDERS,
           borderColor: ring ? color : TRANSPARENT,
-          shadows: [],
+          shadows: EMPTY_SHADOWS,
         },
         record,
       );
@@ -1237,30 +1465,16 @@ export class Walker {
     style: CSSStyleDeclaration,
     tag: string,
     rect: Rect,
-    borders: [number, number, number, number],
+    borders: readonly [number, number, number, number],
     base: { owner: number; scroller: number; clip: number; opacity: number },
     zoom: number,
-    radii: () => Radii,
   ): boolean {
     const el = record.el;
-    const contentBox = () =>
-      insetRect(
-        rect,
-        borders[0] + px(style.paddingTop) * zoom,
-        borders[1] + px(style.paddingRight) * zoom,
-        borders[2] + px(style.paddingBottom) * zoom,
-        borders[3] + px(style.paddingLeft) * zoom,
-      );
-    const contentRadii = (box: Rect) =>
-      insetRadii(
-        radii(),
-        box.y - rect.y,
-        rect.x + rect.width - box.x - box.width,
-        rect.y + rect.height - box.y - box.height,
-        box.x - rect.x,
-      );
+    // Common HTML container elements are never replaced; skip 8 `instanceof` checks per element.
+    if (NON_REPLACED_HTML.has(tag) && el instanceof HTMLElement) return false;
     if (el instanceof HTMLImageElement) {
-      this.image(record, el, style, contentBox(), base, zoom, contentRadii);
+      const box = this.contentBox(style, rect, borders, zoom);
+      this.image(record, el, style, rect, box, base, zoom);
       return true;
     }
     if (el instanceof SVGSVGElement) {
@@ -1268,7 +1482,8 @@ export class Walker {
       return true;
     }
     if (el instanceof HTMLVideoElement || el instanceof HTMLCanvasElement) {
-      this.media(record, el, style, contentBox(), base, zoom, contentRadii);
+      const box = this.contentBox(style, rect, borders, zoom);
+      this.media(record, el, style, rect, box, base, zoom);
       return true;
     }
     if (
@@ -1276,12 +1491,38 @@ export class Walker {
       el instanceof HTMLTextAreaElement ||
       el instanceof HTMLSelectElement
     ) {
-      this.form(record, el, style, rect, borders, contentBox(), base, zoom, radii);
+      const box = this.contentBox(style, rect, borders, zoom);
+      this.form(record, el, style, rect, borders, box, base, zoom);
       return true;
     }
     if (tag === "IFRAME" || tag === "OBJECT" || tag === "EMBED" || el instanceof SVGElement)
       return true;
     return false;
+  }
+
+  private contentBox(
+    style: CSSStyleDeclaration,
+    rect: Rect,
+    borders: readonly [number, number, number, number],
+    zoom: number,
+  ): Rect {
+    return insetRect(
+      rect,
+      borders[0] + px(style.paddingTop) * zoom,
+      borders[1] + px(style.paddingRight) * zoom,
+      borders[2] + px(style.paddingBottom) * zoom,
+      borders[3] + px(style.paddingLeft) * zoom,
+    );
+  }
+
+  private contentRadii(style: CSSStyleDeclaration, rect: Rect, box: Rect, zoom: number): Radii {
+    return insetRadii(
+      this.radiiFor(style, rect, zoom),
+      box.y - rect.y,
+      rect.x + rect.width - box.x - box.width,
+      rect.y + rect.height - box.y - box.height,
+      box.x - rect.x,
+    );
   }
 
   private placeholder(
@@ -1300,9 +1541,9 @@ export class Walker {
         rect,
         radii,
         fill: PLACEHOLDER,
-        border: [0, 0, 0, 0],
+        border: ZERO_BORDERS,
         borderColor: TRANSPARENT,
-        shadows: [],
+        shadows: EMPTY_SHADOWS,
       },
       record,
     );
@@ -1312,10 +1553,10 @@ export class Walker {
     record: ElementRecord,
     img: HTMLImageElement,
     style: CSSStyleDeclaration,
+    rect: Rect,
     content: Rect,
     base: { owner: number; scroller: number; clip: number; opacity: number },
     zoom: number,
-    contentRadii: (box: Rect) => Radii,
   ): void {
     const src = img.currentSrc || img.src;
     if (!src || !img.complete) return;
@@ -1323,7 +1564,9 @@ export class Walker {
     if (img.naturalWidth === 0 && !natural.vector) return;
     const place = fitObject(style.objectFit, style.objectPosition, content, natural, zoom);
     if (!place) return;
-    const radii = rectEqual(place.dest, content) ? contentRadii(content) : ZERO_RADII;
+    const radii = rectEqual(place.dest, content)
+      ? this.contentRadii(style, rect, content, zoom)
+      : ZERO_RADII;
     // A cross-origin picture loaded without CORS can't be read, but its server may allow CORS:
     // a copy loaded with it is drawn instead, and the placeholder only while it loads or if it fails.
     const readable = imageReadable(img, src)
@@ -1385,22 +1628,24 @@ export class Walker {
     record: ElementRecord,
     el: HTMLVideoElement | HTMLCanvasElement,
     style: CSSStyleDeclaration,
+    rect: Rect,
     content: Rect,
     base: { owner: number; scroller: number; clip: number; opacity: number },
     zoom: number,
-    contentRadii: (box: Rect) => Radii,
   ): void {
     const video = el instanceof HTMLVideoElement ? el : null;
     const natural = video
       ? { width: video.videoWidth, height: video.videoHeight }
       : { width: el.width, height: el.height };
     if (!(natural.width > 0 && natural.height > 0)) {
-      if (video?.poster) this.poster(record, video, style, content, base, zoom, contentRadii);
+      if (video?.poster) this.poster(record, video, style, rect, content, base, zoom);
       return;
     }
     const place = fitObject(style.objectFit, style.objectPosition, content, natural, zoom);
     if (!place) return;
-    const radii = rectEqual(place.dest, content) ? contentRadii(content) : ZERO_RADII;
+    const radii = rectEqual(place.dest, content)
+      ? this.contentRadii(style, rect, content, zoom)
+      : ZERO_RADII;
     const key = this.key(el, partContent(0));
     const size = bitmapSize(natural, place.object, this.dpr, false);
     const live = this.host.sourceOf(el, size);
@@ -1420,7 +1665,7 @@ export class Walker {
       ? videoReadable(video) && video.readyState >= 2
       : canvasReadable(el as HTMLCanvasElement);
     if (!readable) {
-      if (video?.poster) this.poster(record, video, style, content, base, zoom, contentRadii);
+      if (video?.poster) this.poster(record, video, style, rect, content, base, zoom);
       else if (video) this.placeholder(record, place.dest, radii, base);
       return;
     }
@@ -1443,10 +1688,10 @@ export class Walker {
     record: ElementRecord,
     video: HTMLVideoElement,
     style: CSSStyleDeclaration,
+    rect: Rect,
     content: Rect,
     base: { owner: number; scroller: number; clip: number; opacity: number },
     zoom: number,
-    contentRadii: (box: Rect) => Radii,
   ): void {
     const image = loadImage(video.poster, video, (el) => this.host.loaded(el));
     if (!image) return;
@@ -1465,7 +1710,9 @@ export class Walker {
       width: place.source.width * k,
       height: place.source.height * k,
     };
-    const radii = rectEqual(place.dest, content) ? contentRadii(content) : ZERO_RADII;
+    const radii = rectEqual(place.dest, content)
+      ? this.contentRadii(style, rect, content, zoom)
+      : ZERO_RADII;
     this.adopt(
       this.bitmap(this.key(video, partContent(0)), base, place.dest, radii, resource, source),
       record,
@@ -1478,11 +1725,10 @@ export class Walker {
     el: HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement,
     style: CSSStyleDeclaration,
     rect: Rect,
-    borders: [number, number, number, number],
+    borders: readonly [number, number, number, number],
     content: Rect,
     base: { owner: number; scroller: number; clip: number; opacity: number },
     zoom: number,
-    radii: () => Radii,
   ): void {
     let value: string;
     if (el instanceof HTMLSelectElement) value = el.selectedOptions[0]?.text ?? "";
@@ -1491,7 +1737,7 @@ export class Walker {
       value = el.value;
       if (BUTTON_TYPES.has(el.type) && !value)
         value = el.type === "reset" ? "Reset" : el.type === "submit" ? "Submit" : "";
-      else if (el.type === "password") value = "•".repeat([...value].length);
+      else if (el.type === "password") value = "•".repeat(codePointCount(value));
     } else value = el.value;
     record.value = el instanceof HTMLSelectElement ? `${el.selectedIndex}` : el.value;
     this.forms.add(record);
@@ -1507,7 +1753,13 @@ export class Walker {
       base.clip,
       base.scroller,
       padding,
-      insetRadii(radii(), borders[0], borders[1], borders[2], borders[3]),
+      insetRadii(
+        this.radiiFor(style, rect, zoom),
+        borders[0],
+        borders[1],
+        borders[2],
+        borders[3],
+      ),
     );
     record.clip = clip;
     const textBase = { ...base, clip };
@@ -1617,17 +1869,16 @@ export class Walker {
   }
 }
 
-function sameDraftKeys(previous: readonly number[], current: readonly Draft[]): boolean {
+function sameDrafts(previous: readonly Draft[], current: readonly Draft[]): boolean {
   if (previous.length !== current.length) return false;
   for (let i = 0; i < previous.length; i += 1) {
-    if (previous[i] !== current[i]?.key) return false;
+    if (previous[i]!.key !== current[i]!.key) return false;
   }
   return true;
 }
 
 function sameChildren(
   previous: readonly (ElementRecord | TextRecord)[],
-  prevTextKeys: readonly (readonly number[] | null)[],
   current: readonly (ElementRecord | TextRecord)[],
 ): boolean {
   if (previous.length !== current.length) return false;
@@ -1638,9 +1889,7 @@ function sameChildren(
     if (a.kind === "element") {
       if (a !== b) return false;
     } else if (b.kind === "text") {
-      if (a.node !== b.node) return false;
-      const keys = prevTextKeys[i];
-      if (!keys || !sameDraftKeys(keys, b.drafts)) return false;
+      if (a.node !== b.node || !sameDrafts(a.drafts, b.drafts)) return false;
     }
   }
   return true;

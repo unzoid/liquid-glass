@@ -33,14 +33,21 @@ export function GlassMorph({
     const folded = 1 - Math.min(1, Math.max(0, progress));
     const scale = 1 - folded * folded;
     const fade = Math.max(0, Math.min(1, (progress - 0.25) * 2));
+    const fadeOpacity = String(fade * fade * (3 - 2 * fade));
+    const remaining = 1 - progress;
+    const controllers = !!scene?.controllers;
     morphScale.set(root, scale);
-    for (const [i, { piece, x, y }] of offsets.current.entries()) {
-      const pose = { x: x * (1 - progress), y: y * (1 - progress), scale: i === 0 ? 1 : scale };
-      if (scene?.controllers) morphPose.set(piece, pose);
-      else morphPose.delete(piece);
+    const list = offsets.current;
+    for (let i = 0; i < list.length; i += 1) {
+      const { piece, x, y } = list[i]!;
+      const px = x * remaining;
+      const py = y * remaining;
+      const ps = i === 0 ? 1 : scale;
+      if (controllers) morphPose.set(piece, { x: px, y: py, scale: ps });
+      else if (morphPose.has(piece)) morphPose.delete(piece);
       glideStyle(scene, piece, {
-        transform: `translate(${pose.x}px,${pose.y}px) scale(${pose.scale})`,
-        opacity: i === 0 ? "1" : String(fade * fade * (3 - 2 * fade)),
+        transform: `translate(${px}px,${py}px) scale(${ps})`,
+        opacity: i === 0 ? "1" : fadeOpacity,
       });
     }
   };
@@ -49,29 +56,61 @@ export function GlassMorph({
     openDamping: 0.91,
     closeResponse: 0.42,
   });
+  const drawRef = useRef(draw);
+  useIsomorphicLayoutEffect(() => {
+    drawRef.current = draw;
+  });
+  const observerRef = useRef<ResizeObserver | null>(null);
+  const observedPieces = useRef<HTMLElement[]>([]);
+  const layoutConfig = useRef({ gap, orientation, scene });
   useIsomorphicLayoutEffect(() => {
     const root = host.current;
     if (!root) return;
-    const pieces = root.querySelectorAll<HTMLElement>(":scope > [data-lg-piece]");
+    const pieces = Array.from(root.querySelectorAll<HTMLElement>(":scope > [data-lg-piece]"));
+    const prev = observedPieces.current;
+    const samePieces =
+      prev.length === pieces.length && pieces.every((piece, i) => prev[i] === piece);
+    const sameLayout =
+      layoutConfig.current.gap === gap &&
+      layoutConfig.current.orientation === orientation &&
+      layoutConfig.current.scene === scene;
     const layout = () => {
       // Measure the resting layout together; transforms never change these offsets.
       const x = root.clientWidth / 2,
         y = root.clientHeight / 2;
-      offsets.current = Array.from(pieces, (piece) => ({
+      offsets.current = observedPieces.current.map((piece) => ({
         piece,
         x: x - piece.offsetLeft - piece.offsetWidth / 2,
         y: y - piece.offsetTop - piece.offsetHeight / 2,
       }));
-      draw(spring.current.value);
-      scene?.requestFrame();
+      drawRef.current(spring.current.value);
+      layoutConfig.current.scene?.requestFrame();
     };
-    layout();
-    if (typeof ResizeObserver === "undefined") return;
-    const resize = new ResizeObserver(layout);
-    resize.observe(root);
-    for (const item of pieces) resize.observe(item);
-    return () => resize.disconnect();
+    if (!samePieces || !sameLayout || !observerRef.current) {
+      observedPieces.current = pieces;
+      layoutConfig.current = { gap, orientation, scene };
+      layout();
+      if (typeof ResizeObserver !== "undefined") {
+        if (!observerRef.current) {
+          observerRef.current = new ResizeObserver(layout);
+          observerRef.current.observe(root);
+        }
+        if (!samePieces) {
+          observerRef.current.disconnect();
+          observerRef.current.observe(root);
+          for (let i = 0; i < pieces.length; i += 1) observerRef.current.observe(pieces[i]!);
+        }
+      }
+    }
   }, [children, gap, orientation, scene, spring]);
+  useIsomorphicLayoutEffect(
+    () => () => {
+      observerRef.current?.disconnect();
+      observerRef.current = null;
+      observedPieces.current = [];
+    },
+    [],
+  );
   return (
     <GlassGroup
       {...props}

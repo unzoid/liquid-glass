@@ -1,7 +1,7 @@
 /** Selection geometry in the bar's local coordinates, projected through the platter's Flex transform. */
 import type { Radii, Rect, Rgba, Shape } from "../protocol";
-import type { Box, RadiusSpec } from "../core/geometry";
-import { clamp, fitRadii, fromBox, resolveRadii, scaleRadii } from "../core/geometry";
+import type { RadiusSpec } from "../core/geometry";
+import { clamp, fitRadii, resolveRadii, scaleRadii } from "../core/geometry";
 import { createSpring, springSet, springTo, stepSpring } from "../core/spring";
 import type { SpringParams } from "../core/spring";
 
@@ -96,39 +96,61 @@ export function createLensMachine(
     const seg = layout.segments[clamp(index, 0, Math.max(0, layout.segments.length - 1))];
     return seg ? seg.x + seg.width / 2 : layout.bar.x + layout.bar.width / 2;
   };
-  const reversed = () => centre(0) > centre(layout.segments.length - 1);
-  const first = () => centre(reversed() ? layout.segments.length - 1 : 0);
-  const last = () => centre(reversed() ? 0 : layout.segments.length - 1);
+  let isReversed = false;
+  let firstCentre = 0;
+  let lastCentre = 0;
+  const syncBounds = () => {
+    const len = layout.segments.length;
+    isReversed = len > 1 && centre(0) > centre(len - 1);
+    firstCentre = centre(isReversed ? len - 1 : 0);
+    lastCentre = centre(isReversed ? 0 : len - 1);
+  };
+  syncBounds();
 
   /** The resting pill size and vertical centre where the lens is, interpolated between segments. */
-  const faceAt = (x: number): { width: number; height: number; y: number } => {
+  const faceResult = { width: 0, height: 0, y: 0 };
+  const faceAt = (px: number): { width: number; height: number; y: number } => {
     const segs = layout.segments;
-    const fallback = {
-      width: layout.bar.height,
-      height: layout.bar.height,
-      y: layout.bar.y + layout.bar.height / 2,
-    };
-    if (segs.length === 0) return fallback;
-    const rtl = reversed();
-    const at = (i: number) => {
-      const s = segs[rtl ? segs.length - 1 - i : i] ?? segs[0]!;
-      return { c: s.x + s.width / 2, width: s.width, height: s.height, y: s.y + s.height / 2 };
-    };
-    let lower = at(0);
-    if (x <= lower.c || segs.length === 1) return lower;
-    for (let i = 1; i < segs.length; i += 1) {
-      const upper = at(i);
-      if (x <= upper.c) {
-        const t = upper.c > lower.c ? (x - lower.c) / (upper.c - lower.c) : 0;
-        return {
-          width: lower.width + (upper.width - lower.width) * t,
-          height: lower.height + (upper.height - lower.height) * t,
-          y: lower.y + (upper.y - lower.y) * t,
-        };
-      }
-      lower = upper;
+    const len = segs.length;
+    if (len === 0) {
+      faceResult.width = layout.bar.height;
+      faceResult.height = layout.bar.height;
+      faceResult.y = layout.bar.y + layout.bar.height / 2;
+      return faceResult;
     }
-    return lower;
+    const s0 = segs[isReversed ? len - 1 : 0]!;
+    let lowerC = s0.x + s0.width / 2;
+    let lowerW = s0.width;
+    let lowerH = s0.height;
+    let lowerY = s0.y + s0.height / 2;
+    if (px <= lowerC || len === 1) {
+      faceResult.width = lowerW;
+      faceResult.height = lowerH;
+      faceResult.y = lowerY;
+      return faceResult;
+    }
+    for (let i = 1; i < len; i += 1) {
+      const s = segs[isReversed ? len - 1 - i : i]!;
+      const upperC = s.x + s.width / 2;
+      const upperW = s.width;
+      const upperH = s.height;
+      const upperY = s.y + s.height / 2;
+      if (px <= upperC) {
+        const t = upperC > lowerC ? (px - lowerC) / (upperC - lowerC) : 0;
+        faceResult.width = lowerW + (upperW - lowerW) * t;
+        faceResult.height = lowerH + (upperH - lowerH) * t;
+        faceResult.y = lowerY + (upperY - lowerY) * t;
+        return faceResult;
+      }
+      lowerC = upperC;
+      lowerW = upperW;
+      lowerH = upperH;
+      lowerY = upperY;
+    }
+    faceResult.width = lowerW;
+    faceResult.height = lowerH;
+    faceResult.y = lowerY;
+    return faceResult;
   };
 
   const x = createSpring(centre(selected));
@@ -152,13 +174,15 @@ export function createLensMachine(
     if (!quiet) return tabAt(layout.segments, selected, px);
     let best = selected,
       distance = Infinity;
-    layout.segments.forEach((r, i) => {
+    const segs = layout.segments;
+    for (let i = 0; i < segs.length; i += 1) {
+      const r = segs[i]!;
       const d = Math.max(r.x - px, px - r.x - r.width);
       if (d < distance) {
         best = i;
         distance = d;
       }
-    });
+    }
     return best;
   }
 
@@ -198,6 +222,7 @@ export function createLensMachine(
     },
     layout(next) {
       layout = next;
+      syncBounds();
       platter.size(next.bar.width, next.bar.height);
       selected = clamp(selected, 0, Math.max(0, next.segments.length - 1));
       if (contact && !next.segments[contact.index]) {
@@ -246,10 +271,10 @@ export function createLensMachine(
       if (delta === 0 && !contact.dragged) return;
       contact.dragged = true;
       const raw = centre(contact.index) + delta;
-      const edge = clamp(raw, first(), last());
+      const edge = clamp(raw, firstCentre, lastCentre);
       const half = width.target / 2;
       const target = quiet
-        ? edge + (first() === last() || reduced() ? 0 : rubberBand(raw - edge, 12))
+        ? edge + (firstCentre === lastCentre || reduced() ? 0 : rubberBand(raw - edge, 12))
         : clamp(raw, bar.x + half, Math.max(bar.x + half, bar.x + bar.width - half));
       travel(contact.highlighted, target, config.follow);
     },
@@ -301,25 +326,37 @@ export function createLensMachine(
       const sx = bar.width ? body.width / bar.width : 1;
       const sy = bar.height ? body.height / bar.height : 1;
       const face = faceAt(x.value);
+      const faceHeight = face.height;
+      const faceY = face.y;
       const model = lift.raised ? 1 : 0;
       if (lift.raised || lift.moving)
         flex.advance(
           dt,
           body.x + (x.value - bar.x) * sx,
           width.target + outset * model,
-          face.height + 16 * model,
+          faceHeight + 16 * model,
         );
       else flex.reset();
-      const selection = fromBox({
-        x: body.x + (x.value - bar.x + flex.offset) * sx,
-        y: body.y + (face.y - bar.y) * sy,
-        width: (width.value + outset * lift.expansion) * flex.sx * sx,
-        height: (face.height + 16 * lift.expansion) * flex.sy * sy,
-      });
-      const hoverFace = faceAt(hover.x.value);
-      const hoverBox: Box = { ...hoverFace, x: hover.x.value };
+      const selW = (width.value + outset * lift.expansion) * flex.sx * sx;
+      const selH = (faceHeight + 16 * lift.expansion) * flex.sy * sy;
+      const selection: Rect = {
+        x: body.x + (x.value - bar.x + flex.offset) * sx - selW / 2,
+        y: body.y + (faceY - bar.y) * sy - selH / 2,
+        width: selW,
+        height: selH,
+      };
       const progress = lift.progress;
       const hoverAlpha = clamp(hover.alpha.value, 0, 1);
+      let hoverPill: Rect | null = null;
+      if (hoverAlpha > 0.001) {
+        const hoverFace = faceAt(hover.x.value);
+        hoverPill = {
+          x: hover.x.value - hoverFace.width / 2,
+          y: hoverFace.y - hoverFace.height / 2,
+          width: hoverFace.width,
+          height: hoverFace.height,
+        };
+      }
       return {
         bar: body,
         barLight: press?.light ?? 0,
@@ -330,7 +367,7 @@ export function createLensMachine(
         lift: progress,
         expansion: lift.expansion,
         magnify: 1 + (quiet ? 0.19 : 0.16) * lift.expansion,
-        hoverPill: hoverAlpha > 0.001 ? fromBox(hoverBox) : null,
+        hoverPill,
         hoverAlpha,
         selected,
         moving:
@@ -430,12 +467,18 @@ export function lensRoom(
   layout: LensLayout,
   profile: LensProfile,
 ): { lensHeight: number; overhang: number } {
-  const pill = Math.max(0, ...layout.segments.map((s) => s.height));
+  let pill = 0;
+  let maxSegWidth = 0;
+  for (let i = 0; i < layout.segments.length; i += 1) {
+    const s = layout.segments[i]!;
+    if (s.height > pill) pill = s.height;
+    if (s.width > maxSegWidth) maxSegWidth = s.width;
+  }
   const bar = layout.bar;
   const floating = profile === "tabBar";
 
   const lensHeight = pill + 16;
-  const widest = Math.max(0, ...layout.segments.map((s) => s.width)) + (floating ? 16 : 24);
+  const widest = maxSegWidth + (floating ? 16 : 24);
   // Allow for the Flex translation and scaling as well as end overscroll.
   const overhang = Math.max((lensHeight * 1.4 - bar.height) / 2, widest * 0.26 + 12);
   return {

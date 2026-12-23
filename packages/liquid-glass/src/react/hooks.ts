@@ -262,23 +262,108 @@ export function useGlassTone(surface?: GlassSurfaceHandle | null): GlassTone | n
   return tone;
 }
 
-/** Several refs as one, keeping React 19 ref cleanups working. */
+function attachRef<T>(ref: NonNullable<Ref<T>>, node: T): () => void {
+  if (typeof ref === "function") {
+    const cleanup = ref(node);
+    return typeof cleanup === "function" ? cleanup : () => ref(null);
+  }
+  ref.current = node;
+  return () => {
+    ref.current = null;
+  };
+}
+
+/**
+ * Several refs as one, keeping React 19 ref cleanups working.
+ * Returns a stable callback so a changing sibling ref (such as an inline user ref) never
+ * detaches and re-attaches unchanged refs like the surface ref.
+ */
 export function useMergedRef<T>(...refs: (Ref<T> | undefined)[]): RefCallback<T> {
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  return useCallback(mergeRefs(...refs), refs);
+  const initialRefs = useRef(refs);
+  const state = useRef<{
+    node: T | null;
+    pending: (Ref<T> | undefined)[];
+    attached: Map<Ref<T>, () => void>;
+  } | null>(null);
+
+  useIsomorphicLayoutEffect(() => {
+    let current = state.current;
+    if (current === null) {
+      current = { node: null, pending: refs, attached: new Map() };
+      state.current = current;
+      return;
+    }
+    current.pending = refs;
+    const node = current.node;
+    if (node === null) return;
+    // Fast check: skip Map diffing when every non-empty ref is already attached and count matches.
+    let expected = 0;
+    let allAttached = true;
+    for (let i = 0; i < refs.length; i += 1) {
+      const ref = refs[i];
+      if (!ref) continue;
+      if (current.attached.has(ref)) expected += 1;
+      else allAttached = false;
+    }
+    if (allAttached && expected === current.attached.size) return;
+    for (const [ref, cleanup] of current.attached) {
+      if (!refs.includes(ref)) {
+        current.attached.delete(ref);
+        cleanup();
+      }
+    }
+    for (let i = 0; i < refs.length; i += 1) {
+      const ref = refs[i];
+      if (ref && !current.attached.has(ref)) {
+        current.attached.set(ref, attachRef(ref, node));
+      }
+    }
+  });
+
+  return useCallback<RefCallback<T>>((node: T | null) => {
+    let current = state.current;
+    if (current === null) {
+      current = { node: null, pending: initialRefs.current, attached: new Map() };
+      state.current = current;
+    }
+    if (node === null) {
+      current.node = null;
+      for (const cleanup of current.attached.values()) cleanup();
+      current.attached.clear();
+      return;
+    }
+    if (current.node !== null && current.node !== node) {
+      for (const cleanup of current.attached.values()) cleanup();
+      current.attached.clear();
+    }
+    current.node = node;
+    const list = current.pending;
+    for (let i = 0; i < list.length; i += 1) {
+      const ref = list[i];
+      if (ref && !current.attached.has(ref)) {
+        current.attached.set(ref, attachRef(ref, node));
+      }
+    }
+    return () => {
+      current.node = null;
+      for (const cleanup of current.attached.values()) cleanup();
+      current.attached.clear();
+    };
+  }, []);
 }
 
 export function mergeRefs<T>(...refs: (Ref<T> | undefined)[]): RefCallback<T> {
   return (node: T | null) => {
     const cleanups: (() => void)[] = [];
     for (const ref of refs) {
+      if (!ref) continue;
       if (typeof ref === "function") {
         const cleanup = ref(node);
         cleanups.push(typeof cleanup === "function" ? cleanup : () => ref(null));
-      } else if (ref) {
-        (ref as { current: T | null }).current = node;
+      } else {
+        ref.current = node;
         cleanups.push(() => {
-          (ref as { current: T | null }).current = null;
+          ref.current = null;
         });
       }
     }
@@ -388,16 +473,23 @@ export function useSurfaceMotion(
   layer: string,
   step: MotionStep,
   skip?: MotionSkip,
-  options?: { readonly movesLayout?: boolean; readonly anchor?: Element | null },
+  options?: {
+    readonly movesLayout?: boolean;
+    readonly anchor?: Element | null;
+    readonly trackLayout?: () => boolean;
+  },
 ): () => void {
   const context = useContext(SceneContext);
   const scene = context?.scene ?? null;
   const engine = context?.engine ?? null;
   const movesLayout = options?.movesLayout ?? false;
   const anchor = options?.anchor;
+  const trackLayout = options?.trackLayout;
   const latest = useRef(step);
+  const trackLayoutRef = useRef(trackLayout);
   useIsomorphicLayoutEffect(() => {
     latest.current = step;
+    trackLayoutRef.current = trackLayout;
   });
   const motion = useRef<{ wake(): void } | null>(null);
   useIsomorphicLayoutEffect(() => {
@@ -407,6 +499,7 @@ export function useSurfaceMotion(
     const sleep =
       skip === "layout"
         ? (now: number) => {
+            if (trackLayoutRef.current && !trackLayoutRef.current()) return false;
             const body = anchor ? pressBodies.get(anchor) : undefined;
             const changed = lastBody !== body;
             lastBody = body;
@@ -434,6 +527,9 @@ let animationsDoc: Document | null = null;
 let animationsAt = Number.NaN;
 let animationsRunning = false;
 
+const isOtherRunningAnimation = (animation: Animation) =>
+  animation.playState === "running" && animation.id !== panelAnimationId;
+
 /**
  * Whether any animation or transition runs in `doc`, looked up once per frame (`now`): one may
  * be moving what glass is placed against, where the scene doesn't look (inside a surface).
@@ -444,11 +540,7 @@ export function animationsRunningAt(now: number, doc: Document): boolean {
     animationsDoc = doc;
     animationsRunning =
       typeof doc.getAnimations === "function" &&
-      doc
-        .getAnimations()
-        .some(
-          (animation) => animation.playState === "running" && animation.id !== panelAnimationId,
-        );
+      doc.getAnimations().some(isOtherRunningAnimation);
   }
   return animationsRunning;
 }
@@ -479,18 +571,49 @@ export function fitFace(
   faceInsets.set(face, inset);
 }
 
+export interface ContainerBasis {
+  readonly left: number;
+  readonly top: number;
+  readonly sx: number;
+  readonly sy: number;
+}
+
+/** Read a container's border box and inverse scale once for batch child measurements. */
+export function containerBasis(container: HTMLElement): ContainerBasis {
+  const b = container.getBoundingClientRect();
+  return {
+    left: b.left,
+    top: b.top,
+    sx: container.offsetWidth / (b.width || 1),
+    sy: container.offsetHeight / (b.height || 1),
+  };
+}
+
+/** An element's border box in a container's px, using a pre-measured `ContainerBasis`. */
+export function rectInBasis(element: Element, basis: ContainerBasis): Rect {
+  const a = element.getBoundingClientRect();
+  return {
+    x: (a.left - basis.left) * basis.sx,
+    y: (a.top - basis.top) * basis.sy,
+    width: a.width * basis.sx,
+    height: a.height * basis.sy,
+  };
+}
+
+/** A pointer event's position in a container's px, using a pre-measured `ContainerBasis`. */
+export function pointInBasis(
+  event: { clientX: number; clientY: number },
+  basis: ContainerBasis,
+): { x: number; y: number } {
+  return {
+    x: (event.clientX - basis.left) * basis.sx,
+    y: (event.clientY - basis.top) * basis.sy,
+  };
+}
+
 /** An element's border box in another element's px (before either's transforms). */
 export function rectIn(element: Element, container: HTMLElement): Rect {
-  const a = element.getBoundingClientRect();
-  const b = container.getBoundingClientRect();
-  const sx = container.offsetWidth / (b.width || 1);
-  const sy = container.offsetHeight / (b.height || 1);
-  return {
-    x: (a.left - b.left) * sx,
-    y: (a.top - b.top) * sy,
-    width: a.width * sx,
-    height: a.height * sy,
-  };
+  return rectInBasis(element, containerBasis(container));
 }
 
 /** A pointer event's position in an element's px (before its transforms). */
@@ -498,10 +621,7 @@ export function pointIn(
   event: { clientX: number; clientY: number },
   element: HTMLElement,
 ): { x: number; y: number } {
-  const rect = element.getBoundingClientRect();
-  const sx = element.offsetWidth / (rect.width || 1);
-  const sy = element.offsetHeight / (rect.height || 1);
-  return { x: (event.clientX - rect.left) * sx, y: (event.clientY - rect.top) * sy };
+  return pointInBasis(event, containerBasis(element));
 }
 
 /** Call both handlers: the component's own and the one passed in props. */
@@ -509,8 +629,9 @@ export function chain<E>(
   own: (event: E) => void,
   theirs: ((event: E) => void) | undefined,
 ): (event: E) => void {
+  if (!theirs) return own;
   return (event) => {
-    theirs?.(event);
+    theirs(event);
     own(event);
   };
 }
@@ -569,19 +690,32 @@ export function runMotion(
   movesLayout = false,
 ) {
   if (scene && !scene.error) {
+    let stopped = false;
     const stop = scene.animate(
       (now) => {
+        if (stopped) return false;
         const moving = tick(now);
-        if (!moving) stop();
+        if (!moving) {
+          stopped = true;
+          stop();
+        }
         return moving;
       },
       { movesLayout },
     );
-    return stop;
+    return () => {
+      stopped = true;
+      stop();
+    };
   }
+  let stopped = false;
   let frame = requestAnimationFrame(step);
   function step(now: number) {
-    if (tick(now)) frame = requestAnimationFrame(step);
+    if (stopped) return;
+    if (tick(now) && !stopped) frame = requestAnimationFrame(step);
   }
-  return () => cancelAnimationFrame(frame);
+  return () => {
+    stopped = true;
+    cancelAnimationFrame(frame);
+  };
 }

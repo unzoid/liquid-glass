@@ -53,6 +53,13 @@ export type GlassSurfaceProps<T extends ElementType = "div"> = GlassSurfaceOwnPr
 
 type AnyProps = Record<string, unknown> & { ref?: Ref<HTMLElement> };
 
+function isEventProp(key: string): boolean {
+  if (key.length <= 2) return false;
+  if (key.charCodeAt(0) !== 111 || key.charCodeAt(1) !== 110) return false;
+  const third = key.charCodeAt(2);
+  return third >= 65 && third <= 90;
+}
+
 /** Props of a `render` element merged with the surface's own: theirs win, except as noted. */
 export function mergeProps(base: AnyProps, own: AnyProps): AnyProps {
   const merged: AnyProps = { ...base };
@@ -66,7 +73,7 @@ export function mergeProps(base: AnyProps, own: AnyProps): AnyProps {
       merged[key] = `${a} ${b}`;
     else if (key === "style" && a && b)
       merged[key] = { ...(a as CSSProperties), ...(b as CSSProperties) };
-    else if (/^on[A-Z]/.test(key) && typeof a === "function" && typeof b === "function")
+    else if (isEventProp(key) && typeof a === "function" && typeof b === "function")
       merged[key] = (...args: unknown[]) => {
         Reflect.apply(a, undefined, args);
         Reflect.apply(b, undefined, args);

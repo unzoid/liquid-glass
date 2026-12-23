@@ -94,9 +94,15 @@ test("a lifted selection reserves the backdrop sampled beyond its refracted edge
   expect(readBounds(draw([{ ...lens, role: "slider" }], {}).set)).toEqual([-4, -4, 120, 76]);
 });
 
-test("backdrop bounds include outer refraction and switch displacement during release", () => {
+test("glass reserves the outward reflection rays without clipping large refractions", () => {
   const body = shape(0);
-  expect(readBounds(draw([body], {}).set)).toEqual([-20, -20, 60, 60]);
+  expect(readBounds(draw([body], {}).set)).toEqual([-64, -64, 104, 104]);
+  const large = { ...body, rect: { x: 0, y: 0, width: 400, height: 320 } };
+  expect(readBounds(draw([large], {}).set)).toEqual([-84, -84, 484, 404]);
+});
+
+test("switch displacement during release reserves only the thumb's own reads", () => {
+  const body = shape(0);
   const thumb: Shape = { ...body, role: "thumb", lift: 0.5, expansion: 0.2 };
   const margin = 4 + (50 - 41 * 0.2) * 0.5;
   expect(readBounds(draw([thumb], {}).set)).toEqual([-margin, -margin, 40 + margin, 40 + margin]);

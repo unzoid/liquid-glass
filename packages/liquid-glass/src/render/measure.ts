@@ -7,6 +7,7 @@ import {
   deleteTarget,
   finishProgram,
   type GL,
+  invalidateColor,
   linkDone,
   type PendingProgram,
   type Target,
@@ -42,7 +43,8 @@ const LINK_POLL_MS = 4;
 interface Waiting {
   readonly backdrop: WebGLTexture;
   readonly box: readonly [number, number, number, number];
-  readonly viewport: { width: number; height: number };
+  readonly width: number;
+  readonly height: number;
 }
 
 interface Readback {
@@ -83,10 +85,17 @@ export class BackdropMeter {
 
   constructor(
     private readonly gl: GL,
-    pending?: PendingProgram,
+    pending?: PendingProgram | null,
   ) {
-    this.linking = pending ?? BackdropMeter.begin(gl);
     this.completion = completionQuery(gl);
+    // On synchronous drivers (null completion query, e.g. iOS Safari WebKit) defer compiling the
+    // meter program until the first measurement after frame 1 unless a pending program was given.
+    this.linking =
+      pending !== undefined
+        ? pending
+        : this.completion !== null
+          ? BackdropMeter.begin(gl)
+          : null;
     this.target = createTarget(gl, WIDTH, 1);
     for (let i = 0; i < BUFFERS; i += 1) {
       const buffer = gl.createBuffer();
@@ -96,12 +105,15 @@ export class BackdropMeter {
 
   /**
    * Whether the program has linked, taking it in once it has; never waits where links can be
-   * watched. Where they can't, the first measurement finishes the link.
+   * watched. Where they can't, the first measurement compiles and finishes the link lazily.
    */
   private linked(): boolean {
     if (this.program) return true;
-    const pending = this.linking;
-    if (!pending) return false;
+    let pending = this.linking;
+    if (!pending) {
+      if (this.completion !== null || this.gl.isContextLost()) return false;
+      pending = BackdropMeter.begin(this.gl);
+    }
     if (this.completion !== null) {
       const now = performance.now();
       if (now - this.linkPolledAt < LINK_POLL_MS) return false;
@@ -147,6 +159,16 @@ export class BackdropMeter {
     box: readonly [number, number, number, number],
     viewport: { width: number; height: number },
   ): void {
+    this.measureDims(id, backdrop, box, viewport.width, viewport.height);
+  }
+
+  private measureDims(
+    id: number,
+    backdrop: WebGLTexture,
+    box: readonly [number, number, number, number],
+    width: number,
+    height: number,
+  ): void {
     if (box[2] - box[0] < 1 || box[3] - box[1] < 1) return;
     if (!this.gathering) {
       if (
@@ -154,19 +176,19 @@ export class BackdropMeter {
         this.idle.length === 0 ||
         !this.linked()
       ) {
-        this.waiting.set(id, { backdrop, box, viewport });
+        this.waiting.set(id, { backdrop, box, width, height });
         return;
       }
       this.gathering = true;
     }
     // A full row: measured with a later readback.
     if (this.ids.length >= WIDTH) {
-      this.waiting.set(id, { backdrop, box, viewport });
+      this.waiting.set(id, { backdrop, box, width, height });
       return;
     }
     this.waiting.delete(id);
     this.ids.push(id);
-    this.queued.push({ backdrop, box, viewport });
+    this.queued.push({ backdrop, box, width, height });
   }
 
   /** Drop measurements still waiting: the backdrops they would read are going away. */
@@ -190,7 +212,6 @@ export class BackdropMeter {
     }
     const gl = this.gl;
     this.draw();
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.target.framebuffer);
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, readback.buffer);
     // Orphan storage before packing so Chromium keeps its async readback shadow copy without
     // warning about overwriting a previously fenced READ buffer.
@@ -199,8 +220,10 @@ export class BackdropMeter {
     gl.readPixels(0, 0, WIDTH, 1, gl.RGBA, gl.UNSIGNED_BYTE, 0);
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
     readback.sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    const recycled = readback.ids;
+    recycled.length = 0;
     readback.ids = this.ids;
-    this.ids = [];
+    this.ids = recycled;
     this.pending.push(readback);
     gl.flush();
   }
@@ -217,6 +240,7 @@ export class BackdropMeter {
       return;
     }
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.target.framebuffer);
+    invalidateColor(gl);
     gl.viewport(0, 0, WIDTH, 1);
     gl.enable(gl.SCISSOR_TEST);
     gl.disable(gl.BLEND);
@@ -229,8 +253,8 @@ export class BackdropMeter {
         const next = queued[end]!;
         if (
           next.backdrop !== first.backdrop ||
-          next.viewport.width !== first.viewport.width ||
-          next.viewport.height !== first.viewport.height
+          next.width !== first.width ||
+          next.height !== first.height
         )
           break;
         end += 1;
@@ -246,7 +270,7 @@ export class BackdropMeter {
       }
       gl.scissor(start, 0, count, 1);
       gl.bindTexture(gl.TEXTURE_2D, first.backdrop);
-      gl.uniform2f(u.uViewport, first.viewport.width, first.viewport.height);
+      gl.uniform2f(u.uViewport, first.width, first.height);
       gl.uniform1i(u.uOffset, start);
       gl.uniform4fv(u.uBoxes, this.boxes, 0, count * 4);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
@@ -267,8 +291,8 @@ export class BackdropMeter {
     ) {
       const waiting = [...this.waiting];
       this.waiting.clear();
-      for (const [id, { backdrop, box, viewport }] of waiting)
-        this.measure(id, backdrop, box, viewport);
+      for (const [id, { backdrop, box, width, height }] of waiting)
+        this.measureDims(id, backdrop, box, width, height);
       this.flush();
     }
     const readings: BackdropReading[] = [];
@@ -284,16 +308,18 @@ export class BackdropMeter {
       gl.bindBuffer(gl.PIXEL_PACK_BUFFER, readback.buffer);
       gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, bytes);
       gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null);
-      readback.ids.forEach((id, index) => {
+      const readIds = readback.ids;
+      for (let index = 0; index < readIds.length; index += 1) {
+        const o = index * 4;
         readings.push({
-          id,
-          luma: (bytes[index * 4] ?? 0) / 255,
-          contrast: (bytes[index * 4 + 1] ?? 0) / 255,
-          bright: (bytes[index * 4 + 2] ?? 0) / 255,
-          detail: (bytes[index * 4 + 3] ?? 0) / 255,
+          id: readIds[index]!,
+          luma: (bytes[o] ?? 0) / 255,
+          contrast: (bytes[o + 1] ?? 0) / 255,
+          bright: (bytes[o + 2] ?? 0) / 255,
+          detail: (bytes[o + 3] ?? 0) / 255,
         });
-      });
-      readback.ids = [];
+      }
+      readIds.length = 0;
       this.idle.push(readback);
     }
     return readings;

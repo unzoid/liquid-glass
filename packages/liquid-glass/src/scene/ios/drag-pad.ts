@@ -98,46 +98,54 @@ export function createDragPad(
   const listen = { passive: true, signal: abort.signal } as const;
 
   let unit = 1;
+  let lastWidth = -1;
+  let lastHeight = -1;
+  let lastUnit = -1;
   let offsetX = 0;
   let offsetY = 0;
   let origin: { x: number; y: number; left: number; top: number } | null = null;
   let coasting = false;
   let touches = 0;
   let timer = 0;
-  let sampled = { left: 0, top: 0 };
+  let sampledLeft = 0;
+  let sampledTop = 0;
+  let recenteredLeft = NaN;
+  let recenteredTop = NaN;
   let stopSampling: (() => void) | null = null;
   let on = false;
 
-  const left = () => scroller.scrollLeft + offsetX;
-  const top = () => scroller.scrollTop + offsetY;
-  const position = (): Point | null =>
-    origin
-      ? { x: origin.x - (left() - origin.left) / unit, y: origin.y - (top() - origin.top) / unit }
-      : null;
-
   // Size the scroller in device pixels and scale it back down to the host's size.
   const size = () => {
-    unit = Math.max(1, window.devicePixelRatio || 1);
-    scroller.style.width = `${host.clientWidth * unit}px`;
-    scroller.style.height = `${host.clientHeight * unit}px`;
+    const nextUnit = Math.max(1, window.devicePixelRatio || 1);
+    const w = host.clientWidth;
+    const h = host.clientHeight;
+    if (w === lastWidth && h === lastHeight && nextUnit === lastUnit) return;
+    unit = lastUnit = nextUnit;
+    lastWidth = w;
+    lastHeight = h;
+    scroller.style.width = `${w * unit}px`;
+    scroller.style.height = `${h * unit}px`;
     scroller.style.transform = `scale(${1 / unit})`;
   };
 
   /** Jump back near the middle in whole periods, folding the jump into the offsets. */
   const recentre = (force = false) => {
     if (!force && (touches > 0 || origin || coasting)) return;
-    const step = (value: number) => {
-      const from = value - middle;
-      return from - (from % pad.period);
-    };
-    const dx = step(scroller.scrollLeft);
-    const dy = step(scroller.scrollTop);
+    const beforeLeft = scroller.scrollLeft;
+    const beforeTop = scroller.scrollTop;
+    const fromX = beforeLeft - middle;
+    const dx = fromX - (fromX % pad.period);
+    const fromY = beforeTop - middle;
+    const dy = fromY - (fromY % pad.period);
     if (dx === 0 && dy === 0) return;
-    const before = { left: scroller.scrollLeft, top: scroller.scrollTop };
-    scroller.scrollLeft = before.left - dx;
-    scroller.scrollTop = before.top - dy;
-    offsetX += before.left - scroller.scrollLeft;
-    offsetY += before.top - scroller.scrollTop;
+    scroller.scrollLeft = beforeLeft - dx;
+    scroller.scrollTop = beforeTop - dy;
+    const afterLeft = scroller.scrollLeft;
+    const afterTop = scroller.scrollTop;
+    offsetX += beforeLeft - afterLeft;
+    offsetY += beforeTop - afterTop;
+    recenteredLeft = afterLeft;
+    recenteredTop = afterTop;
   };
 
   const idleSoon = () => {
@@ -155,13 +163,18 @@ export function createDragPad(
   };
 
   const read = () => {
-    const point = position();
     env.telemetry.tick(TelemetryCounter.inputSample);
-    if (!point) return;
-    const now = { left: left(), top: top() };
-    if (now.left === sampled.left && now.top === sampled.top) return;
-    sampled = now;
+    if (!origin) return;
+    const curLeft = scroller.scrollLeft + offsetX;
+    const curTop = scroller.scrollTop + offsetY;
+    if (curLeft === sampledLeft && curTop === sampledTop) return;
+    sampledLeft = curLeft;
+    sampledTop = curTop;
     env.telemetry.tick(TelemetryCounter.inputUnique);
+    const point: Point = {
+      x: origin.x - (curLeft - origin.left) / unit,
+      y: origin.y - (curTop - origin.top) / unit,
+    };
     if (coasting) handlers.coast?.(point);
     else handlers.move(point);
   };
@@ -170,8 +183,11 @@ export function createDragPad(
     window.clearTimeout(timer);
     coasting = false;
     if (!origin) recentre(true);
-    origin = { x: point.x, y: point.y, left: left(), top: top() };
-    sampled = { left: origin.left, top: origin.top };
+    const curLeft = scroller.scrollLeft + offsetX;
+    const curTop = scroller.scrollTop + offsetY;
+    origin = { x: point.x, y: point.y, left: curLeft, top: curTop };
+    sampledLeft = curLeft;
+    sampledTop = curTop;
     stopSampling ??= env.addSampler(read);
     env.wake();
   };
@@ -211,7 +227,7 @@ export function createDragPad(
       on = true;
       begin(point);
     },
-    { signal: abort.signal },
+    listen,
   );
   // Native panning cancels the pointer stream, so the end of a touch comes from touch events.
   const touchEnd = (event: TouchEvent) => {
@@ -234,8 +250,20 @@ export function createDragPad(
   scroller.addEventListener(
     "scroll",
     () => {
+      // Programmatic recentre fires an async scroll while idle; don't wake the parked loop for it.
+      if (
+        !on &&
+        !coasting &&
+        touches === 0 &&
+        scroller.scrollLeft === recenteredLeft &&
+        scroller.scrollTop === recenteredTop
+      ) {
+        recenteredLeft = NaN;
+        recenteredTop = NaN;
+        return;
+      }
       idleSoon();
-      env.wake();
+      if (on || coasting || touches > 0) env.wake();
     },
     listen,
   );

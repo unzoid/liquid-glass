@@ -191,10 +191,10 @@ function Panel({
         return;
       anchorBox = r;
       if (r.bottom < 0 || r.right < 0 || r.top > window.innerHeight || r.left > window.innerWidth) {
-        node.style.visibility = "hidden";
+        if (node.style.visibility !== "hidden") node.style.visibility = "hidden";
         return;
       }
-      node.style.visibility = "";
+      // Read all layout/computed properties before writing styles to avoid forced reflows.
       const vh = document.documentElement.clientHeight || window.innerHeight;
       const preferred = side === "auto" ? (r.top > vh - r.bottom ? "top" : "bottom") : side;
       const rtl = getComputedStyle(node).direction === "rtl";
@@ -209,6 +209,7 @@ function Panel({
       // bounds change while menus open and must never reposition a top popover.
       const natural = Math.min(maxHeight, body.offsetHeight);
       const size = { width: node.offsetWidth, height: natural };
+      if (node.style.visibility) node.style.visibility = "";
       const mode = replaceTrigger ? "over" : "beside";
       let next = placePanel(r, size, preferred, logical, gap, 0, mode);
       if (!replaceTrigger && (next.side === "left" || next.side === "right")) {
@@ -237,7 +238,8 @@ function Panel({
         button: { x: r.left - left, y: r.top - top, width: r.width, height: r.height },
         side: next.side,
       };
-      node.style.transformOrigin = replaceTrigger && !morphing ? "0px 0px" : `${ax}px ${ay}px`;
+      const origin = replaceTrigger && !morphing ? "0px 0px" : `${ax}px ${ay}px`;
+      if (node.style.transformOrigin !== origin) node.style.transformOrigin = origin;
       // Spring between explicit placements, but follow scrolling and resizing
       // directly. Keep the current velocity if another choice interrupts a move.
       const animate = initial && node.style.left !== "" && !prefersReducedMotion();
@@ -255,7 +257,8 @@ function Panel({
       initial = false;
       paint();
       if (node.dataset.side !== next.side) node.dataset.side = next.side;
-      content.style.maxHeight = next.maxHeight + "px";
+      const nextMaxHeight = next.maxHeight + "px";
+      if (content.style.maxHeight !== nextMaxHeight) content.style.maxHeight = nextMaxHeight;
     };
     layout();
     let last = performance.now();
@@ -292,8 +295,8 @@ function Panel({
         return;
       layout();
     };
-    window.addEventListener("scroll", scroll, true);
-    window.addEventListener("resize", refresh);
+    window.addEventListener("scroll", scroll, { capture: true, passive: true });
+    window.addEventListener("resize", refresh, { passive: true });
     return () => {
       stopMotion?.();
       stop?.();
@@ -417,8 +420,8 @@ function Panel({
       e.preventDefault();
       setOpen(false);
     };
-    document.addEventListener("pointerdown", outside);
-    document.addEventListener("focusin", outside);
+    document.addEventListener("pointerdown", outside, { passive: true });
+    document.addEventListener("focusin", outside, { passive: true });
     document.addEventListener("keydown", key);
     return () => {
       document.removeEventListener("pointerdown", outside);

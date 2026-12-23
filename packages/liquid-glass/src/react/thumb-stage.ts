@@ -30,6 +30,12 @@ export function useThumbStage(scene: GlassScene | null, initial: Size) {
   return { fixed, knob, setKnob, size, setSize };
 }
 
+const lastThumbTransform = new WeakMap<
+  HTMLElement,
+  { scene: GlassScene; transform: string; playback: boolean }
+>();
+const EMPTY_SHAPES: Shape[] = [];
+
 /** Place the lens in the fixed canvas and fit the fading face to the same rect. */
 export function placeThumb(
   scene: GlassScene,
@@ -45,15 +51,31 @@ export function placeThumb(
   const dy = rect ? rect.y + (rect.height - size.height) / 2 : 0;
   const scale = rect ? ` scale(${rect.width / size.width},${rect.height / size.height})` : "";
   const transform = `translate3d(${travel + dx}px,${dy}px,0)${scale}`;
-  if (playback) scene.glide(knob, { transform });
-  else {
-    scene.glide(knob, null);
-    knob.style.transform = transform;
+  const prev = lastThumbTransform.get(knob);
+  if (!prev || prev.scene !== scene || prev.transform !== transform || prev.playback !== playback) {
+    lastThumbTransform.set(knob, { scene, transform, playback });
+    if (playback) scene.glide(knob, { transform });
+    else {
+      scene.glide(knob, null);
+      knob.style.transform = transform;
+    }
   }
-  return shapes.map((shape) => ({
-    ...shape,
-    rect: { ...shape.rect, x: shape.rect.x + base + travel },
-  }));
+  if (shapes.length === 0) return EMPTY_SHAPES;
+  const shift = base + travel;
+  const out: Shape[] = [];
+  for (let i = 0; i < shapes.length; i += 1) {
+    const shape = shapes[i]!;
+    out.push({
+      ...shape,
+      rect: {
+        x: shape.rect.x + shift,
+        y: shape.rect.y,
+        width: shape.rect.width,
+        height: shape.rect.height,
+      },
+    });
+  }
+  return out;
 }
 
 /** Same end easing as the CSS clamp on the fill, expressed in unscaled track pixels. */

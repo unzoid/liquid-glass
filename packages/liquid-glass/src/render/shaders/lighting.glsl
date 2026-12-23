@@ -20,20 +20,25 @@ vec3 finish(vec3 seen, vec2 n, float d) {
     float within = max(-d, 0.0);
     float facing = dot(n, uLight.xy);
     float alignment = abs(facing);
-    // Only one of the opposing lights contributes at a time.
-    float shine = alignment * alignment * alignment;
     float flank = 1.0 - alignment;
-    float bump = smoothstep(0.0, 7.0, within) * (1.0 - smoothstep(7.0, SHADE_DEPTH, within));
+    float bump = within < 7.0 ? smoothstep(0.0, 7.0, within) : 1.0 - smoothstep(7.0, SHADE_DEPTH, within);
     float flankBand = 1.0 - smoothstep(5.0, 17.0, within);
     seen *= 1.0 - (SHADE * max(facing, 0.0) * bump + SHADE * flank * flankBand);
-    // The caller multiplies by face coverage. Keep the highlight's weight relative to
-    // the covered part of the pixel. 0.85 gives the same area as the old cos^3 bevel.
-    float bevel = rimCoverage(-d, 0.85 * BEVEL) / max(coverage(d), 1e-4);
-    float gleam = uLighting.x * shine * bevel;
-    float carried = 1.0 - clamp(within / SHEEN_DEPTH, 0.0, 1.0);
-    float sheen = uLighting.y * shine * carried;
-    seen += (1.0 - seen) * sheen;
-    seen = min(seen + gleam, vec3(1.0));
+    float rawBevel = rimCoverage(-d, 0.85 * BEVEL);
+    if (within < SHEEN_DEPTH || rawBevel > 0.0) {
+      // Only one of the opposing lights contributes at a time.
+      float shine = alignment * alignment * alignment;
+      if (within < SHEEN_DEPTH) {
+        float sheen = uLighting.y * shine * (1.0 - within * (1.0 / SHEEN_DEPTH));
+        seen += (1.0 - seen) * sheen;
+      }
+      if (rawBevel > 0.0) {
+        // The caller multiplies by face coverage. Keep the highlight's weight relative to
+        // the covered part of the pixel. 0.85 gives the same area as the old cos^3 bevel.
+        float gleam = uLighting.x * shine * (rawBevel / max(coverage(d), 1e-4));
+        seen = min(seen + gleam, vec3(1.0));
+      }
+    }
   }
   return seen;
 }
@@ -41,13 +46,15 @@ vec3 finish(vec3 seen, vec2 n, float d) {
 // Darken only the part of the pixel occupied by the outer hairline. Bound the opacity
 // before weighting it, so shades near black cannot turn a sliver into a solid dot.
 float hairline(vec2 p, vec2 n, float d) {
-  float band = rimCoverage(d, HAIRLINE_WIDTH);
   float dark = 0.0;
-  if (band > 0.0) {
-    float flank = 1.0 - abs(dot(n, LIGHT_AXIS));
-    float strength = uLighting.z * mix(uLighting.w, 1.0, flank);
-    float luma = dot(sharpAt(p), LUMA);
-    dark = band * min(strength / max(luma, 0.35), 0.9);
+  if (uLighting.z > 0.0) {
+    float band = rimCoverage(d, HAIRLINE_WIDTH);
+    if (band > 0.0) {
+      float flank = 1.0 - abs(n.y);
+      float strength = uLighting.z * mix(uLighting.w, 1.0, flank);
+      float luma = dot(sharpAt(p), LUMA);
+      dark = band * min(strength / max(luma, 0.35), 0.9);
+    }
   }
   return dark;
 }
@@ -62,7 +69,7 @@ float thumbHairline(vec2 p, vec2 n, float d) {
 vec3 thumbFace(vec3 seen, vec2 n, float depth, bool toggle) {
   float facing = dot(n, uLight);
   float flank = 1.0 - abs(facing);
-  float shoulder = smoothstep(0.0, 0.5, depth) * (1.0 - smoothstep(0.5, 0.94, depth));
+  float shoulder = depth < 0.5 ? smoothstep(0.0, 0.5, depth) : 1.0 - smoothstep(0.5, 0.94, depth);
   float shade = max(facing, 0.0) * shoulder;
   float ends = flank * (1.0 - smoothstep(0.16, 0.56, depth));
   vec3 chroma = seen - dot(seen, LUMA);
@@ -79,8 +86,12 @@ vec3 thumbFace(vec3 seen, vec2 n, float depth, bool toggle) {
 
 vec3 finishThumb(vec3 seen, vec2 n, float d, bool toggle) {
   seen = finish(seen, n, d);
-  float rim = rimCoverage(-d, uPixel * 0.9) / max(coverage(d), 1e-4);
-  return seen * (1.0 - rim * mix(0.16, (toggle ? 0.4 : 0.07) * (1.0 - abs(n.y)), uOptics.x));
+  float rawRim = rimCoverage(-d, uPixel * 0.9);
+  if (rawRim > 0.0) {
+    float rim = rawRim / max(coverage(d), 1e-4);
+    seen *= 1.0 - rim * mix(0.16, (toggle ? 0.4 : 0.07) * (1.0 - abs(n.y)), uOptics.x);
+  }
+  return seen;
 }
 
 #endif

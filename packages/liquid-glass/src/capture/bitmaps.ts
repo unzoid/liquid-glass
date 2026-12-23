@@ -123,12 +123,16 @@ export class BitmapStore {
   }
 
   private ready(resource: Resource, image: ImageBitmap): void {
+    const inIdle = this.idle.has(resource) || this.idleDrawn.has(resource);
+    if (inIdle) this.idlePixels -= resource.width * resource.height;
     resource.state = "ready";
     resource.width = image.width;
     resource.height = image.height;
+    if (inIdle) this.idlePixels += resource.width * resource.height;
     const previous = this.uploads.get(resource.bitmap);
     if (previous && previous !== image) previous.close();
     this.uploads.set(resource.bitmap, image);
+    if (inIdle) this.trim(IDLE_PIXELS, IDLE_COUNT);
   }
 
   private fail(resource: Resource): void {
@@ -162,13 +166,18 @@ export class BitmapStore {
 
   /** Release unused bitmaps down to a budget, the synchronously drawn ones first. */
   trim(pixels: number, count: number): void {
-    for (const list of [this.idleDrawn, this.idle]) {
-      for (const resource of list) {
-        if (this.idlePixels <= pixels && this.idle.size + this.idleDrawn.size <= count) return;
-        list.delete(resource);
-        this.idlePixels -= resource.width * resource.height;
-        this.free(resource);
-      }
+    if (this.idlePixels <= pixels && this.idle.size + this.idleDrawn.size <= count) return;
+    for (const resource of this.idleDrawn) {
+      if (this.idlePixels <= pixels && this.idle.size + this.idleDrawn.size <= count) return;
+      this.idleDrawn.delete(resource);
+      this.idlePixels -= resource.width * resource.height;
+      this.free(resource);
+    }
+    for (const resource of this.idle) {
+      if (this.idlePixels <= pixels && this.idle.size + this.idleDrawn.size <= count) return;
+      this.idle.delete(resource);
+      this.idlePixels -= resource.width * resource.height;
+      this.free(resource);
     }
   }
 
@@ -202,7 +211,7 @@ export class BitmapStore {
       transfer.push(image);
       this.sent.add(id);
     }
-    this.uploads = new Map();
+    this.uploads.clear();
     const releases = this.releases;
     this.releases = [];
     return { bitmaps, transfer, releases };

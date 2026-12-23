@@ -18,6 +18,7 @@ import {
   createTarget,
   deleteTarget,
   type GL,
+  invalidateColor,
   linkDone,
   type PendingProgram,
   type Target,
@@ -26,6 +27,7 @@ import {
   arrangeShapes,
   frostGamma,
   GlassPass,
+  type GlassVariant,
   readBounds,
   variantOf,
   warmOrder,
@@ -97,7 +99,8 @@ interface Slot {
   signatureLo: number;
   signatureHi: number;
   labels: Target | null;
-  labelSignature: string;
+  labelSigLo: number;
+  labelSigHi: number;
   /** What the placeholder shows, in parts, so a frame redraws only the part that changed. */
   shown: Shown | null;
   /** Last `globalCompositeOperation` written to `context`, reset when the canvas resizes. */
@@ -168,6 +171,7 @@ interface MaterialFacts {
 interface ShapeFacts {
   readonly shapes: readonly Shape[];
   readonly set: ShapeSet;
+  readonly variant: GlassVariant;
   /** Local CSS px: where the glass reads, its bodies, and its shapes with the merge and outline. */
   readonly read: Box;
   readonly body: Box;
@@ -242,9 +246,9 @@ interface Gpu {
 /** The programs a renderer starts with, linking (see `Renderer.start`). */
 interface Starting {
   readonly item: PendingProgram;
-  readonly frost: { down: PendingProgram; blur: PendingProgram };
+  readonly frost: { down: PendingProgram; blur: PendingProgram } | null;
   readonly glass: PendingProgram;
-  readonly measure: PendingProgram;
+  readonly measure: PendingProgram | null;
 }
 
 export class Renderer {
@@ -278,6 +282,8 @@ export class Renderer {
   private readonly maxCanvas: number;
   /** Scratch reused by every frame (one frame renders at a time). */
   private readonly planned = new Set<number>();
+  private readonly plans: Plan[] = [];
+  private readonly drawn: Plan[] = [];
   private readonly regions = new Map<Plan, Box>();
   private readonly spots = new Map<Plan, [number, number]>();
   private readonly frostNeed = new Map<string, Box[]>();
@@ -287,6 +293,21 @@ export class Renderer {
   private readonly sortedJobs: Job[] = [];
   private readonly textureOrder = new Map<WebGLTexture, number>();
   private readonly ownerById = new Map<number, SurfaceFrame>();
+  private readonly viewBuf: [number, number, number, number] = [0, 0, 0, 0];
+  private readonly viewportBuf = { width: 0, height: 0 };
+  private readonly placeItems: { plan: Plan; w: number; h: number }[] = [];
+  private readonly packPrimary = new Packer(0, 0);
+  private readonly packDry = new Packer(0, 0);
+  private readonly packOverflow = new Packer(0, 0);
+  private readonly timingsBuf: Timings = {
+    underlay: 0,
+    frost: 0,
+    glass: 0,
+    copy: 0,
+    surfaces: 0,
+    partial: 0,
+    pixels: 0,
+  };
   private ownerBuf = new Float32Array(0);
 
   constructor(
@@ -298,17 +319,20 @@ export class Renderer {
     this.maxTexture = gl.getParameter(gl.MAX_TEXTURE_SIZE) as number;
     const dims = gl.getParameter(gl.MAX_VIEWPORT_DIMS) as Int32Array;
     this.maxCanvas = Math.min(this.maxTexture, dims[0] ?? 4096, dims[1] ?? 4096, 8192);
-    // Every program starts linking now, so drivers that can link them side by side do. Where a
-    // link can't be watched, the first status check waits for it anyway: finish them here.
-    this.starting = beginGpu(gl);
-    if (completionQuery(gl) === null) this.start();
+    // On parallel drivers kick off all startup shaders at once so they compile side by side.
+    // On synchronous drivers (e.g. iOS Safari WebKit) compile only item + single-body glass up
+    // front; frost and backdrop-meter compile lazily on first actual use.
+    const parallel = completionQuery(gl) !== null;
+    this.starting = beginGpu(gl, parallel);
+    if (!parallel) this.start();
   }
 
   /**
    * Whether the renderer can draw, taking in its startup programs once they have linked. Where
    * links can be watched (`KHR_parallel_shader_compile`) this never waits: the worker asks again
    * later and meanwhile handles what the page sends (canvases, display lists, bitmap uploads).
-   * The backdrop meter isn't waited for: the first frames' readings are taken once it links.
+   * Frost and backdrop meter aren't waited for here: frost finishes on first frosted draw, and
+   * the first frames' readings are taken once the meter links.
    * Throws if a program failed to compile.
    */
   start(): boolean {
@@ -316,9 +340,8 @@ export class Renderer {
     const starting = this.starting;
     if (!starting || this.gl.isContextLost()) return false;
     const query = completionQuery(this.gl);
-    // In the order they were started, which is the order a serial driver links them in.
-    for (const pending of [starting.item, starting.frost.down, starting.frost.blur, starting.glass])
-      if (!linkDone(this.gl, pending, query)) return false;
+    if (!linkDone(this.gl, starting.item, query) || !linkDone(this.gl, starting.glass, query))
+      return false;
     this.starting = null;
     this.gpu = finishGpu(this.gl, starting);
     return true;
@@ -363,7 +386,8 @@ export class Renderer {
       signatureLo: NaN,
       signatureHi: NaN,
       labels: null,
-      labelSignature: "",
+      labelSigLo: NaN,
+      labelSigHi: NaN,
       shown: null,
       compositeOp: "source-over",
     });
@@ -441,9 +465,10 @@ export class Renderer {
     for (const slot of this.slots.values()) {
       forget(slot);
       slot.labels = null;
-      slot.labelSignature = "";
+      slot.labelSigLo = NaN;
+      slot.labelSigHi = NaN;
     }
-    this.starting = beginGpu(gl);
+    this.starting = beginGpu(gl, completionQuery(gl) !== null);
     // Recovery is rare: finish at once rather than keep a restored context waiting for frames.
     const starting = this.starting;
     this.starting = null;
@@ -471,16 +496,16 @@ export class Renderer {
     return this.gpu === null || this.gl.isContextLost();
   }
 
-  render(frame: FrameMessage): Timings {
-    const timings: Timings = {
-      underlay: 0,
-      frost: 0,
-      glass: 0,
-      copy: 0,
-      surfaces: 0,
-      partial: 0,
-      pixels: 0,
-    };
+  render(frame: FrameMessage, measureTimings = false): Timings {
+    const timings = this.timingsBuf;
+    timings.redrawn = undefined;
+    timings.underlay = 0;
+    timings.frost = 0;
+    timings.glass = 0;
+    timings.copy = 0;
+    timings.surfaces = 0;
+    timings.partial = 0;
+    timings.pixels = 0;
     const gpu = this.gpu;
     if (!gpu || this.gl.isContextLost()) return timings;
     const gl = this.gl;
@@ -494,10 +519,16 @@ export class Renderer {
     const pw = Math.max(1, Math.round(vw * scale));
     const ph = Math.max(1, Math.round(vh * scale));
     if (pw !== this.sceneWidth || ph !== this.sceneHeight) this.resizeScene(pw, ph);
-    const view: Box = [0, 0, vw, vh];
-    let started = performance.now();
+    const view = this.viewBuf;
+    view[0] = 0;
+    view[1] = 0;
+    view[2] = vw;
+    view[3] = vh;
+    let started = 0;
 
-    const viewport = { width: vw, height: vh };
+    const viewport = this.viewportBuf;
+    viewport.width = vw;
+    viewport.height = vh;
 
     // Display list and per-frame tables. The display list rewrites its offsets every frame, so
     // they are kept in `lastOffsets`, which only changes when they do.
@@ -515,7 +546,8 @@ export class Renderer {
     // 1. Plan. A surface that neither shows nor reads anything on screen is left out: it changes
     // nothing anyone sees, and nothing else depends on it. Its placeholder (and any the page
     // didn't send) forgets what it shows, so it is drawn whole once it is back on screen.
-    const plans: Plan[] = [];
+    const plans = this.plans;
+    plans.length = 0;
     const planned = this.planned;
     planned.clear();
     for (const surface of frame.surfaces) {
@@ -543,17 +575,20 @@ export class Renderer {
     // the number of backdrop layers is how deep glass is stacked, not how many surfaces there
     // are: 32 cards gliding over a page are two or three levels, not 32.
     const groups: Plan[][] = [];
-    plans.forEach((plan, index) => {
+    for (let index = 0; index < plans.length; index += 1) {
+      const plan = plans[index]!;
       let level = 0;
+      const rank = plan.surface.rank;
       for (let other = 0; other < index; other += 1) {
-        const below = plans[other];
-        if (!below || below.surface.rank >= plan.surface.rank || below.level < level) continue;
+        const below = plans[other]!;
+        if (below.surface.rank >= rank) break;
+        if (below.level < level) continue;
         if (intersects(below.footprint, plan.paint) || intersects(plan.footprint, below.paint))
           level = below.level + 1;
       }
       plan.level = level;
       (groups[level] ??= []).push(plan);
-    });
+    }
     // What each level's backdrop must hold: where its surfaces read, and what the levels above
     // need of it. Kept as separate boxes, so far apart glass repaints only what is behind it.
     const need: Region[] = groups.map(() => []);
@@ -625,13 +660,15 @@ export class Renderer {
     // at one end of the page must not redraw, and re-present, glass at the other end.
     // A lower surface enters as its own final hash, so this is one step per surface however deep
     // the glass is stacked.
-    for (const plan of plans) {
+    for (let i = 0; i < plans.length; i += 1) {
+      const plan = plans[i]!;
       hash.begin();
       hash.exact(this.list.pageStamp(plan.paint, this.lastOffsets));
-      for (const lower of plans) {
-        if (lower === plan) break;
-        if (lower.surface.rank < plan.surface.rank && intersects(lower.footprint, plan.paint))
-          hash.pair(lower.lo, lower.hi);
+      const rank = plan.surface.rank;
+      for (let j = 0; j < i; j += 1) {
+        const lower = plans[j]!;
+        if (lower.surface.rank >= rank) break;
+        if (intersects(lower.footprint, plan.paint)) hash.pair(lower.lo, lower.hi);
       }
       hash.finish();
       const readLo = hash.lo;
@@ -659,26 +696,24 @@ export class Renderer {
       plan.lo = hash.lo;
       plan.hi = hash.hi;
     }
-    const dirty = plans.filter((plan) => {
-      const slot = this.slots.get(plan.surface.id);
-      if (!slot) return false;
-      // Off screen but reading what is on it: it still shapes the plan, but has nothing to show.
-      if (isEmpty(plan.footprint)) {
-        forget(slot);
-        return false;
-      }
-      return slot.signatureLo !== plan.lo || slot.signatureHi !== plan.hi;
-    });
     // The device px of each dirty placeholder that differ from what it shows: often much less
     // than all of it (a lens moving in a still bar; glass moving with its shadow unchanged), and
     // sometimes nothing (only its opacity changed, which CSS applies). Only that is drawn, sent
     // through the GL canvas and copied, which is what presenting costs in Gecko and WebKit.
     const regions = this.regions;
     regions.clear();
-    const drawn: Plan[] = [];
-    for (const plan of dirty) {
+    const drawn = this.drawn;
+    drawn.length = 0;
+    for (let i = 0; i < plans.length; i += 1) {
+      const plan = plans[i]!;
       const slot = this.slots.get(plan.surface.id);
       if (!slot) continue;
+      // Off screen but reading what is on it: it still shapes the plan, but has nothing to show.
+      if (isEmpty(plan.footprint)) {
+        forget(slot);
+        continue;
+      }
+      if (slot.signatureLo === plan.lo && slot.signatureHi === plan.hi) continue;
       const region = this.changedRegion(plan, slot);
       if (isEmpty(region)) {
         slot.signatureLo = plan.lo;
@@ -703,7 +738,8 @@ export class Renderer {
     );
     const spots = this.place(drawn, regions);
     // Used only when the dirty surfaces don't all fit the GL canvas at once (then spots is empty).
-    const overflow = new Packer(this.canvas.width, this.canvas.height);
+    const overflow = this.packOverflow;
+    if (spots.size === 0) overflow.resize(this.canvas.width, this.canvas.height);
 
     // 2-4, level by level.
     const frosts = this.frosts;
@@ -714,7 +750,7 @@ export class Renderer {
       const id = frostId(level, plan.sigma, plan.gamma);
       let frost = frosts.get(id);
       if (!frost) {
-        const at = performance.now();
+        const at = measureTimings ? performance.now() : 0;
         const target = level.layer.target;
         if (!target) return null;
         frost = gpu.frost.ensure(
@@ -726,7 +762,7 @@ export class Renderer {
           viewport,
         );
         frosts.set(id, frost);
-        timings.frost += performance.now() - at;
+        if (measureTimings) timings.frost += performance.now() - at;
       }
       return frost;
     };
@@ -746,7 +782,7 @@ export class Renderer {
       const level = levels[index];
       const group = groups[index];
       if (!level || !group) continue;
-      started = performance.now();
+      if (measureTimings) started = performance.now();
       if (index === 0) this.ensurePage(gpu, level, need[0] ?? [], scale, view);
       else if (level.key !== levels[index - 1]?.key) {
         this.ensureLayer(
@@ -762,7 +798,7 @@ export class Renderer {
         );
       }
       level.layer.usedAt = this.frameIndex;
-      timings.underlay += performance.now() - started;
+      if (measureTimings) timings.underlay += performance.now() - started;
 
       for (const plan of group) {
         const region = regions.get(plan);
@@ -775,13 +811,13 @@ export class Renderer {
         if (width !== plan.width || height !== plan.height) timings.partial += 1;
         timings.pixels += width * height;
         const frost = frostFor(plan, level);
-        started = performance.now();
+        if (measureTimings) started = performance.now();
         let spot = spots.get(plan) ?? overflow.place(width, height);
         if (!spot) {
           // More than the GL canvas holds: present what is drawn so far and start over at its top.
           this.drawJobs(gpu, jobs, viewport);
           jobs.length = 0;
-          timings.copy += this.copy(copies);
+          timings.copy += this.copy(copies, measureTimings);
           copies.length = 0;
           overflow.reset();
           spot = overflow.place(width, height);
@@ -789,11 +825,10 @@ export class Renderer {
         if (!spot) continue;
         const labels = this.labelsFor(gpu, plan, slot, scale);
         // The placeholder's origin in the GL canvas, so that `region` lands on `spot`.
-        const origin = [spot[0] - region[0], spot[1] - region[1]] as const;
         jobs.push({
           plan,
-          x: origin[0],
-          y: origin[1],
+          x: spot[0] - region[0],
+          y: spot[1] - region[1],
           region,
           backdrop: target,
           frost,
@@ -814,12 +849,12 @@ export class Renderer {
           canvasWidth: plan.width,
           canvasHeight: plan.height,
         });
-        timings.glass += performance.now() - started;
+        if (measureTimings) timings.glass += performance.now() - started;
       }
     }
     this.drawJobs(gpu, jobs, viewport);
     gl.disable(gl.SCISSOR_TEST);
-    timings.copy += this.copy(copies);
+    timings.copy += this.copy(copies, measureTimings);
     gpu.meter.flush();
     gl.disable(gl.SCISSOR_TEST);
     this.sweep(gpu);
@@ -867,7 +902,7 @@ export class Renderer {
     }
     if (this.starting) {
       const { item, frost, glass, measure } = this.starting;
-      for (const pending of [item, frost.down, frost.blur, glass, measure])
+      for (const pending of [item, frost?.down, frost?.blur, glass, measure])
         abortProgram(gl, pending);
       this.starting = null;
     }
@@ -1053,6 +1088,10 @@ export class Renderer {
     if (!missing.length) return;
     const gl = this.gl;
     layer.target ??= createTarget(gl, this.sceneWidth, this.sceneHeight);
+    if (!current) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, layer.target.framebuffer);
+      invalidateColor(gl);
+    }
     const painted: Box[] = [];
     const [r, g, b, a] = this.list.backdrop;
     for (const box of missing) {
@@ -1122,6 +1161,10 @@ export class Renderer {
         labels: slot ? this.labelsFor(gpu, plan, slot, scale) : null,
         frost: frostFor(plan, below),
       });
+    }
+    if (!current && regions.length > 0) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, target.framebuffer);
+      invalidateColor(gl);
     }
     for (const { region, pixels } of regions) {
       gl.disable(gl.SCISSOR_TEST);
@@ -1280,10 +1323,20 @@ export class Renderer {
     if (!slot.labels || slot.labels.width !== width || slot.labels.height !== height) {
       deleteTarget(gl, slot.labels);
       slot.labels = createTarget(gl, width, height);
-      slot.labelSignature = "";
+      slot.labelSigLo = NaN;
+      slot.labelSigHi = NaN;
     }
-    const signature = `${this.list.ownerVersion(surface.id)}:${this.scrollVersion}:${surface.bleed.join(",")}:${dpr}:${scale}`;
-    if (slot.labelSignature !== signature) {
+    hash.begin();
+    hash.exact(this.list.ownerVersion(surface.id));
+    hash.exact(this.scrollVersion);
+    hash.exact(surface.bleed[0]);
+    hash.exact(surface.bleed[1]);
+    hash.exact(surface.bleed[2]);
+    hash.exact(surface.bleed[3]);
+    hash.exact(dpr);
+    hash.exact(scale);
+    hash.finish();
+    if (slot.labelSigLo !== hash.lo || slot.labelSigHi !== hash.hi) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, slot.labels.framebuffer);
       gl.disable(gl.SCISSOR_TEST);
       gl.clearColor(0, 0, 0, 0);
@@ -1294,7 +1347,8 @@ export class Renderer {
         { space: 1, localOrigin: [left, top], scale: dpr, region: [0, 0, width, height] },
         this.atlas,
       );
-      slot.labelSignature = signature;
+      slot.labelSigLo = hash.lo;
+      slot.labelSigHi = hash.hi;
     }
     return {
       texture: slot.labels.texture,
@@ -1399,9 +1453,9 @@ export class Renderer {
   }
 
   /** Copy drawn regions of the GL canvas into their placeholders. Returns ms spent. */
-  private copy(copies: readonly Copy[]): number {
+  private copy(copies: readonly Copy[], measureTimings = false): number {
     if (!copies.length) return 0;
-    const started = performance.now();
+    const started = measureTimings ? performance.now() : 0;
     // One snapshot of the GL canvas for every placeholder: drawing the canvas itself into each
     // would make the browser resolve its whole drawing buffer once per surface.
     const frame = this.canvas.transferToImageBitmap();
@@ -1429,7 +1483,7 @@ export class Renderer {
       context.drawImage(frame, x, y, width, height, dx, dy, width, height);
     }
     frame.close();
-    return performance.now() - started;
+    return measureTimings ? performance.now() - started : 0;
   }
 
   /**
@@ -1446,23 +1500,28 @@ export class Renderer {
     if (!plans.length) return spots;
     let area = 0;
     let widest = 0;
-    const sorted = plans.map((plan) => {
-      const r = regions.get(plan) ?? [0, 0, plan.width, plan.height];
-      const w = r[2] - r[0];
-      const h = r[3] - r[1];
+    const sorted = this.placeItems;
+    sorted.length = 0;
+    for (let i = 0; i < plans.length; i += 1) {
+      const plan = plans[i]!;
+      const r = regions.get(plan);
+      const w = r ? r[2] - r[0] : plan.width;
+      const h = r ? r[3] - r[1] : plan.height;
       area += w * h;
       widest = Math.max(widest, w);
-      return { plan, w, h };
-    });
+      sorted.push({ plan, w, h });
+    }
     // Tallest first, then widest; ties keep their order (sort is stable).
     sorted.sort((a, b) => b.h - a.h || b.w - a.w);
+    const packer = this.packPrimary;
     const pack = (width: number, height: number): boolean => {
       spots.clear();
-      const packer = new Packer(width, height);
-      for (const { plan, w, h } of sorted) {
-        const spot = packer.place(w, h);
+      packer.resize(width, height);
+      for (let i = 0; i < sorted.length; i += 1) {
+        const item = sorted[i]!;
+        const spot = packer.place(item.w, item.h);
         if (!spot) return false;
-        spots.set(plan, spot);
+        spots.set(item.plan, spot);
       }
       return true;
     };
@@ -1470,8 +1529,12 @@ export class Renderer {
       this.maxCanvas,
       roundUp(Math.max(widest, Math.sqrt(area) * 1.25, CANVAS_STEP), CANVAS_STEP),
     );
-    const dry = new Packer(width, this.maxCanvas);
-    for (const { w, h } of sorted) dry.place(w, h);
+    const dry = this.packDry;
+    dry.resize(width, this.maxCanvas);
+    for (let i = 0; i < sorted.length; i += 1) {
+      const item = sorted[i]!;
+      dry.place(item.w, item.h);
+    }
     const height = Math.min(this.maxCanvas, roundUp(Math.max(dry.used, CANVAS_STEP), CANVAS_STEP));
     // The size the last frames needed: shrinking to less would only grow again.
     this.recentWidths[this.recentNext] = width;
@@ -1520,19 +1583,20 @@ export class Renderer {
 }
 
 /**
- * Start compiling and linking every startup shader at once so ANGLE can compile them in parallel
- * across worker threads before any status query stalls the thread.
+ * Start compiling and linking startup shaders. Where `KHR_parallel_shader_compile` is supported,
+ * kick off all passes so ANGLE compiles them across worker threads; on synchronous drivers
+ * compile only item + single-body glass up front and defer frost & backdrop meter until first use.
  */
-function beginGpu(gl: GL): Starting {
+function beginGpu(gl: GL, parallel: boolean): Starting {
   return {
     item: ItemPainter.begin(gl),
-    frost: FrostCache.begin(gl),
+    frost: parallel ? FrostCache.begin(gl) : null,
     glass: GlassPass.begin(gl),
-    measure: BackdropMeter.begin(gl),
+    measure: parallel ? BackdropMeter.begin(gl) : null,
   };
 }
 
-/** The passes, from programs `beginGpu` started; the meter's may still be linking. */
+/** The passes, from programs `beginGpu` started; frost and meter may still link lazily. */
 function finishGpu(gl: GL, starting: Starting): Gpu {
   const { item, frost, glass, measure } = starting;
   let painter: ItemPainter | null = null;
@@ -1548,7 +1612,7 @@ function finishGpu(gl: GL, starting: Starting): Gpu {
     if (painter) painter.dispose();
     else abortProgram(gl, item);
     if (frostCache) frostCache.dispose();
-    else {
+    else if (frost) {
       abortProgram(gl, frost.down);
       abortProgram(gl, frost.blur);
     }
@@ -1562,9 +1626,9 @@ function finishGpu(gl: GL, starting: Starting): Gpu {
 function planSurface(surface: SurfaceFrame, facts: Facts, view: Box, dpr: number): Plan {
   const scale = surfaceScale(surface);
   const read = intersect(toScreen(surface, scale, facts.shapes.read), view);
-  const { sigma, gamma, frostReach } = facts.material;
+  const { sigma, gamma, frostReach: reach } = facts.material;
   // Frost reaches 2.5 sigma and a cell past what glass reads (see frost.ts).
-  const paint = sigma > 0 ? intersect(expand(read, frostReach), view) : read;
+  const paint = sigma > 0 ? intersect(expand(read, reach), view) : read;
   const [top, right, bottom, left] = surface.bleed;
   const footprint = intersect(
     toScreen(surface, scale, [
@@ -1663,6 +1727,7 @@ function shapeFacts(surface: SurfaceFrame): ShapeFacts {
   return {
     shapes: surface.shapes,
     set,
+    variant: variantOf(set),
     read: readBounds(set),
     body,
     inside,
@@ -1743,7 +1808,7 @@ function byDrawState(a: Job, b: Job): number {
   const am = a.plan.facts.material;
   const bm = b.plan.facts.material;
   return (
-    variantOf(a.plan.set) - variantOf(b.plan.set) ||
+    a.plan.facts.shapes.variant - b.plan.facts.shapes.variant ||
     a.backdropKey - b.backdropKey ||
     a.frostKey - b.frostKey ||
     am.lo - bm.lo ||
@@ -2009,9 +2074,18 @@ class Packer {
   used = 0;
 
   constructor(
-    private readonly width: number,
-    private readonly height: number,
+    private width: number,
+    private height: number,
   ) {}
+
+  resize(width: number, height: number): void {
+    this.width = width;
+    this.height = height;
+    this.x = 0;
+    this.y = 0;
+    this.row = 0;
+    this.used = 0;
+  }
 
   place(width: number, height: number): [number, number] | null {
     if (width > this.width || height > this.height) return null;

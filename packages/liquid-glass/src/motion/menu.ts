@@ -14,6 +14,27 @@ const ABSORB = { dampingRatio: 0.8, response: 0.49 };
 const KICK = { dampingRatio: 1, response: 0.14 };
 const BLUR_IN = { dampingRatio: 1, response: 0.21 };
 const BLUR_OUT = { dampingRatio: 0.8, response: 0.315 };
+const UNION_IN = { dampingRatio: 1, response: 0.07 };
+const UNION_OUT = { dampingRatio: 1, response: 0.42 };
+const LABEL_CLOSE = { dampingRatio: 1, response: 0.114 };
+
+function stepChannel(
+  s: Spring,
+  start: number,
+  elapsed: number,
+  dt: number,
+  delay: number,
+  target: number,
+  params: typeof EJECT,
+): boolean {
+  // Split each channel at its own deadline, even when a frame spans several.
+  if (start < delay && elapsed >= delay) {
+    advance(s, delay - start);
+    aim(s, target, params);
+    return advance(s, elapsed - delay);
+  }
+  return advance(s, dt);
+}
 
 export interface Morph {
   readonly open: Spring;
@@ -51,11 +72,17 @@ export function retarget(m: Morph, opening: boolean, instant: boolean) {
   aim(m.groupKick, instant || opening ? 0 : 1, ABSORB);
   aim(m.round, opening && instant ? 0 : 1, main);
   aim(m.scale, instant ? 1 : 2, BLUR_IN);
-  aim(m.union, instant ? 0 : 20, { dampingRatio: 1, response: 0.07 });
-  aim(m.label, end, opening ? BLUR_IN : { dampingRatio: 1, response: 0.114 });
+  aim(m.union, instant ? 0 : 20, UNION_IN);
+  aim(m.label, end, opening ? BLUR_IN : LABEL_CLOSE);
   if (instant) {
-    for (const s of [m.open, m.trigger, m.kick, m.groupKick, m.round, m.scale, m.union, m.label])
-      springSet(s, s.target);
+    springSet(m.open, m.open.target);
+    springSet(m.trigger, m.trigger.target);
+    springSet(m.kick, m.kick.target);
+    springSet(m.groupKick, m.groupKick.target);
+    springSet(m.round, m.round.target);
+    springSet(m.scale, m.scale.target);
+    springSet(m.union, m.union.target);
+    springSet(m.label, m.label.target);
   }
 }
 
@@ -63,22 +90,16 @@ export function stepMorph(m: Morph, dt: number): boolean {
   const opening = m.open.target === 1;
   const main = opening ? EJECT : ABSORB;
   const start = m.elapsed;
-  m.elapsed += dt;
-  let moving = false;
-  function channel(s: Spring, delay: number, target: number, params: typeof EJECT) {
-    // Split each channel at its own deadline, even when a frame spans several.
-    if (start < delay && m.elapsed >= delay) {
-      advance(s, delay - start);
-      aim(s, target, params);
-      moving = advance(s, m.elapsed - delay) || moving;
-    } else moving = advance(s, dt) || moving;
-  }
-  for (const s of [m.open, m.label, m.trigger]) moving = advance(s, dt) || moving;
-  channel(m.kick, 0.07, 0, main);
-  channel(m.groupKick, 0.105, 0, ABSORB);
-  channel(m.scale, opening ? 0.084 : 0.07, 1, BLUR_OUT);
-  channel(m.union, opening ? 0.21 : 0.07, 0, { dampingRatio: 1, response: 0.42 });
-  channel(m.round, 0.07, opening ? 0 : 1, main);
+  const elapsed = (m.elapsed = start + dt);
+  let moving = advance(m.open, dt);
+  moving = advance(m.label, dt) || moving;
+  moving = advance(m.trigger, dt) || moving;
+  moving = stepChannel(m.kick, start, elapsed, dt, 0.07, 0, main) || moving;
+  moving = stepChannel(m.groupKick, start, elapsed, dt, 0.105, 0, ABSORB) || moving;
+  moving = stepChannel(m.scale, start, elapsed, dt, opening ? 0.084 : 0.07, 1, BLUR_OUT) || moving;
+  moving =
+    stepChannel(m.union, start, elapsed, dt, opening ? 0.21 : 0.07, 0, UNION_OUT) || moving;
+  moving = stepChannel(m.round, start, elapsed, dt, 0.07, opening ? 0 : 1, main) || moving;
   return moving;
 }
 

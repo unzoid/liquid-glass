@@ -33,16 +33,32 @@ export interface GlassCalloutProps extends ComponentPropsWithRef<"div"> {
 /** How far the tip stands off the edge, and how wide it is. */
 const reach = 11;
 const width = 10;
+const TIP_RADII = [5, 5, 5, 5] as const;
 
 /** The tip's box in the callout's px, on the edge facing `target`, or null if none faces it. */
 export function tipRect(size: { width: number; height: number }, radius: number, target: Rect) {
   const x = target.x + target.width / 2;
   const y = target.y + target.height / 2;
   // How far past each edge the centre is, outwards; the edge it is furthest past faces it.
-  const past = [-y, x - size.width, y - size.height, -x];
-  const most = Math.max(...past);
+  const p0 = -y;
+  const p1 = x - size.width;
+  const p2 = y - size.height;
+  const p3 = -x;
+  let most = p0;
+  let side = 0;
+  if (p1 > most) {
+    most = p1;
+    side = 1;
+  }
+  if (p2 > most) {
+    most = p2;
+    side = 2;
+  }
+  if (p3 > most) {
+    most = p3;
+    side = 3;
+  }
   if (most <= 0) return null;
-  const side = past.indexOf(most);
   const along = side % 2 === 0 ? size.width : size.height;
   // Clear of the corners, where the tip would sit on the curve.
   const at = Math.min(Math.max(side % 2 === 0 ? x : y, radius), along - radius) - width / 2;
@@ -144,7 +160,7 @@ export function useCalloutSurface({
         pressed ? { ...pressed, x: target.x + pressed.x, y: target.y + pressed.y } : target,
       );
       if (!tip) return { shapes: [body], moving: false };
-      return { shapes: [body, { ...body, rect: tip, radii: [5, 5, 5, 5] }], moving: false };
+      return { shapes: [body, { ...body, rect: tip, radii: TIP_RADII }], moving: false };
     },
     "layout",
     { anchor: pointAt },

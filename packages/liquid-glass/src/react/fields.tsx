@@ -1,5 +1,5 @@
 import { ActionButton } from "./button";
-import { useRef, useState, type ReactNode, type Ref } from "react";
+import { memo, useRef, useState, type ReactNode, type Ref } from "react";
 import {
   useControllable,
   useIsomorphicLayoutEffect,
@@ -65,9 +65,13 @@ function SymbolIcon({ path }: { path: string }) {
 }
 
 const cross = "M6 6l12 12M6 18 18 6";
+const SEARCH_SPRING = { dampingRatio: 0.82, response: 0.32 } as const;
+const SEARCH_ICON = <SymbolIcon path="M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0ZM15 15l6 6" />;
+const SEND_ICON = <SymbolIcon path="M12 20V4m-7 7 7-7 7 7" />;
+const CROSS_ICON = <SymbolIcon path={cross} />;
 
 // Keep the canvas and text layout fixed. Only the glass body's right end moves.
-function SearchBody({ open, ring }: { open: boolean; ring: boolean }) {
+const SearchBody = memo(function SearchBody({ open, ring }: { open: boolean; ring: boolean }) {
   const scene = useGlassScene();
   const surface = useGlassSurfaceContext();
   const outline = useRef<SVGSVGElement>(null);
@@ -79,8 +83,7 @@ function SearchBody({ open, ring }: { open: boolean; ring: boolean }) {
       const target = Number(open);
       const spring = progress.current;
       if (scene?.reducedMotion) springSet(spring, target);
-      else if (spring.target !== target)
-        springTo(spring, target, { dampingRatio: 0.82, response: 0.32 });
+      else if (spring.target !== target) springTo(spring, target, SEARCH_SPRING);
       const moving = stepSpring(spring, dt);
       const width = s.size.width || s.element.offsetWidth;
       const height = s.size.height || s.element.offsetHeight;
@@ -125,7 +128,7 @@ function SearchBody({ open, ring }: { open: boolean; ring: boolean }) {
       <path strokeWidth="3" />
     </svg>
   ) : null;
-}
+});
 
 function Field({
   label,
@@ -152,7 +155,6 @@ function Field({
     setExpanded(false);
     toggle.current?.focus();
   };
-  const icon = <SymbolIcon path="M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0ZM15 15l6 6" />;
   const reset = () => {
     change("");
     input.current?.focus();
@@ -186,10 +188,10 @@ function Field({
             }
           }}
         >
-          {icon}
+          {SEARCH_ICON}
         </ActionButton>
       ) : (
-        !onSend && icon
+        !onSend && SEARCH_ICON
       )}
       <input
         tabIndex={open ? undefined : -1}
@@ -216,19 +218,19 @@ function Field({
         }}
       />
       {onSend ? (
-        <ActionButton
-          type="button"
-          data-lg-send=""
-          aria-label={sendLabel}
-          disabled={disabled || !text.trim()}
-          onClick={send}
-        >
-          <SymbolIcon path="M12 20V4m-7 7 7-7 7 7" />
-        </ActionButton>
+          <ActionButton
+            type="button"
+            data-lg-send=""
+            aria-label={sendLabel}
+            disabled={disabled || !text.trim()}
+            onClick={send}
+          >
+            {SEND_ICON}
+          </ActionButton>
       ) : (
         text && (
           <ActionButton type="button" aria-label="Clear search" disabled={disabled} onClick={reset}>
-            <SymbolIcon path={cross} />
+            {CROSS_ICON}
           </ActionButton>
         )
       )}
@@ -255,7 +257,7 @@ export function GlassNotice({ children, action, onDismiss, ...glass }: GlassNoti
       )}
       {onDismiss && (
         <ActionButton type="button" aria-label="Dismiss" onClick={onDismiss}>
-          <SymbolIcon path={cross} />
+          {CROSS_ICON}
         </ActionButton>
       )}
     </GlassSurface>

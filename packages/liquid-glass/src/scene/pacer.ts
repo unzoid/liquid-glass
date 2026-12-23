@@ -108,7 +108,11 @@ export function createPacer(options: PacerOptions): Pacer {
   };
   const stopVsync = () => {
     window.clearTimeout(vsync.hold);
-    cancelAnimationFrame(vsync.frame);
+    vsync.hold = 0;
+    if (vsync.frame) {
+      cancelAnimationFrame(vsync.frame);
+      vsync.frame = 0;
+    }
     boost?.rest();
     vsync.active = false;
   };
@@ -208,6 +212,11 @@ export function createPacer(options: PacerOptions): Pacer {
     }
   };
 
+  const onPortTimer = () => {
+    portTimer = 0;
+    tick();
+  };
+
   if (channel) {
     // Round `at` up to the next sample slot on the grid anchored at the last vsync, 1 ms early.
     const slot = (anchor: number, at: number) =>
@@ -228,13 +237,7 @@ export function createPacer(options: PacerOptions): Pacer {
         return;
       }
       target = next;
-      portTimer = window.setTimeout(
-        () => {
-          portTimer = 0;
-          tick();
-        },
-        Math.max(0, target - now),
-      );
+      portTimer = window.setTimeout(onPortTimer, Math.max(0, target - now));
     });
     channel.port1.start();
   }
@@ -244,12 +247,14 @@ export function createPacer(options: PacerOptions): Pacer {
   // A hidden page draws nothing; coming back wakes the loop to catch up.
   const onVisibility = () => {
     if (document.visibilityState === "visible") pacer.wake();
-    else if (running) {
-      if (frame) cancelAnimationFrame(frame);
-      frame = 0;
-      clearPortTimer();
-      running = false;
-      stopVsync();
+    else {
+      if (running) {
+        if (frame) cancelAnimationFrame(frame);
+        frame = 0;
+        clearPortTimer();
+        running = false;
+      }
+      if (vsync.active) stopVsync();
     }
   };
   document.addEventListener("visibilitychange", onVisibility);

@@ -12,8 +12,10 @@ import { placeThumb, useThumbStage } from "./thumb-stage";
 import {
   capturePointer,
   chain,
+  containerBasis,
   fitFace,
   pointIn,
+  pointInBasis,
   prefersReducedMotion,
   useClickGuard,
   useControllable,
@@ -24,6 +26,7 @@ import {
   useIsomorphicLayoutEffect,
   useMergedRef,
   useSurfaceMotion,
+  type ContainerBasis,
 } from "./hooks";
 
 export interface GlassSwitchProps extends Omit<
@@ -117,6 +120,7 @@ export function GlassSwitch({
     [engine],
   );
   const pointer = useRef<number | null>(null);
+  const pointerBasis = useRef<ContainerBasis | null>(null);
   const clickGuard = useClickGuard();
   const applied = useRef({ offset: NaN, face: NaN, on: checked, well: NaN });
 
@@ -257,6 +261,7 @@ export function GlassSwitch({
   useIsomorphicLayoutEffect(() => {
     if (!disabled || !machine?.pressed) return;
     pointer.current = null;
+    pointerBasis.current = null;
     machine.release(false, performance.now());
     wake();
   }, [disabled, machine, wake]);
@@ -289,26 +294,34 @@ export function GlassSwitch({
           if (event.defaultPrevented || event.button !== 0 || pointer.current !== null || !root)
             return;
           if (padded && event.pointerType === "touch") return;
-          if (!press(pointIn(event, root).x)) return;
+          const basis = containerBasis(root);
+          if (!press(pointInBasis(event, basis).x)) return;
           pointer.current = event.pointerId;
+          pointerBasis.current = basis;
           capturePointer(root, event.pointerId);
         }, onPointerDown)}
         onPointerMove={chain((event: PointerEvent<HTMLButtonElement>) => {
-          if (event.pointerId === pointer.current && root) drag(pointIn(event, root).x);
+          if (event.pointerId === pointer.current && root) {
+            const basis = pointerBasis.current;
+            drag(basis ? pointInBasis(event, basis).x : pointIn(event, root).x);
+          }
         }, onPointerMove)}
         onPointerUp={chain((event: PointerEvent<HTMLButtonElement>) => {
           if (event.pointerId !== pointer.current) return;
           pointer.current = null;
+          pointerBasis.current = null;
           release(true);
         }, onPointerUp)}
         onPointerCancel={chain((event: PointerEvent<HTMLButtonElement>) => {
           if (event.pointerId !== pointer.current) return;
           pointer.current = null;
+          pointerBasis.current = null;
           release(false);
         }, onPointerCancel)}
         onLostPointerCapture={chain((event: PointerEvent<HTMLButtonElement>) => {
           if (event.pointerId !== pointer.current) return;
           pointer.current = null;
+          pointerBasis.current = null;
           release(false);
         }, onLostPointerCapture)}
         onKeyDown={chain((event: KeyboardEvent<HTMLButtonElement>) => {

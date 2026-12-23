@@ -764,7 +764,9 @@ function MenuPanel({
       }
     }
     // Before measuring: a panel may be at least as wide as its trigger.
-    node.style.setProperty("--lg-anchor-width", `${anchor.width}px`);
+    const anchorWidth = `${anchor.width}px`;
+    if (node.style.getPropertyValue("--lg-anchor-width") !== anchorWidth)
+      node.style.setProperty("--lg-anchor-width", anchorWidth);
     const size = { width: node.offsetWidth, height: Math.min(maxHeight, inner.scrollHeight) };
     const rtl = getComputedStyle(node).direction === "rtl";
     const logical =
@@ -815,10 +817,13 @@ function MenuPanel({
       }
     }
     const top = Math.round(placedTop);
-    node.style.left = `${left}px`;
-    node.style.top = `${top}px`;
-    node.style.maxHeight = `${Math.floor(next.maxHeight)}px`;
-    node.dataset.side = next.side;
+    const nextLeft = `${left}px`;
+    const nextTop = `${top}px`;
+    const nextMaxHeight = `${Math.floor(next.maxHeight)}px`;
+    if (node.style.left !== nextLeft) node.style.left = nextLeft;
+    if (node.style.top !== nextTop) node.style.top = nextTop;
+    if (node.style.maxHeight !== nextMaxHeight) node.style.maxHeight = nextMaxHeight;
+    if (node.dataset.side !== next.side) node.dataset.side = next.side;
     const panelRect = { x: 0, y: 0, width: size.width, height: Math.floor(next.maxHeight) };
     let buttonRect: Rect = { ...anchor, x: anchor.x - left, y: anchor.y - top };
     if (keepTrigger) {
@@ -879,7 +884,7 @@ function MenuPanel({
         place();
       });
     };
-    window.addEventListener("resize", again);
+    window.addEventListener("resize", again, { passive: true });
     window.addEventListener("scroll", again, { capture: true, passive: true });
     const observer =
       typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => again()) : null;
@@ -1137,8 +1142,8 @@ function MenuPanel({
     const away = () => {
       if (!menu.sub && !document.hasFocus()) menu.setOpen(false);
     };
-    document.addEventListener("pointerdown", outside, true);
-    window.addEventListener("blur", away);
+    document.addEventListener("pointerdown", outside, { capture: true, passive: true });
+    window.addEventListener("blur", away, { passive: true });
     return () => {
       document.removeEventListener("pointerdown", outside, true);
       window.removeEventListener("blur", away);

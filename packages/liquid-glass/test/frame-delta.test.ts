@@ -198,12 +198,12 @@ test("startup never waits for a link where links can be watched, and warms varia
   expect(renderer.startPending).toBe(true);
   expect(statusChecks()).toHaveLength(0);
 
-  // Everything but the meter links: the renderer can draw; the meter links on its own time.
+  // Item and single-body glass link: the renderer can draw while frost and the meter finish lazily.
   for (const program of names.values()) if (program !== "measure") done.add(program);
   expect(renderer.start()).toBe(true);
   expect(renderer.lost).toBe(false);
   expect(renderer.startPending).toBe(false);
-  expect(statusChecks()).toHaveLength(4);
+  expect(statusChecks()).toHaveLength(2);
   expect(renderer.linksInBackground).toBe(true);
 
   // A scene with a switch links its thumbs first; each step only starts or takes in a link.

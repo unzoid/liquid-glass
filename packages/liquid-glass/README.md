@@ -240,15 +240,18 @@ Chrome and Safari, but Firefox doesn't ship it yet.
   is meant for glass over media, with bold, bright content on it. Floating clear panels (menus,
   popovers, palettes) frost lightly, since they carry text.
 
-Both share the rim: within 15 px of the edge, what is behind is pulled inward by up to a third of
-the corner radius, falling off with the 2.5th power of the depth, red and blue split by 22% of
-it on clear glass. Light comes from straight above: two thin specular rims on a 1.2 px bevel, a
-sheen just inside the top and bottom, a faint shade along the flanks, and a hairline just outside
-the edge.
+Both materials bend the backdrop along a circular rim profile. Clear glass also separates
+the red and blue channels near the edge. A thin bevel catches the light above and below,
+with a softer sheen inside and a hairline outside.
 
-With `specular` (on the scene, or on any surface or control), these same highlights turn toward
-the pointer, or with the device's tilt where the browser reports it without asking, instead of
-staying above. Nothing else is added, so they stay just as subtle. Off by default.
+Buttons, bars and panels automatically pick up nearby color in the same scene. Each edge
+samples up to 60 local CSS px outward, so a colorful photo above a button can light its
+top edge across a dark gap. Regular glass uses the blurred backdrop for a soft reflection.
+Clear glass over media picks up less color. Flat backgrounds and neutral content add no
+color. Slider and switch thumbs keep their own lighting.
+
+The optional `specular` setting moves the directional highlights with the pointer or device
+tilt where available. Nearby color responds to the scene even with `specular` off (the default).
 
 ### Clear or tinted regular glass (`tintAmount`)
 

@@ -128,14 +128,30 @@ export function createSwitchMachine(
         springSet(well, well.target);
       const offset = position.value * layout.travel * (layout.rtl ? -1 : 1);
       const frame = thumb.advance(dt, now, offset, layout.thumbSize);
-      return {
-        ...frame,
+      const result: {
+        progress: number;
+        stretch: number;
+        expansion?: number;
+        crossScale?: number;
+        lensOffset?: number;
+        position: number;
+        offset: number;
+        well: number;
+        on: boolean;
+        moving: boolean;
+      } = {
+        progress: frame.progress,
+        stretch: frame.stretch,
         position: position.value,
         offset,
         well: well.value,
         on: drag?.landing ?? current,
         moving: position.active || well.active || frame.moving,
       };
+      if (frame.expansion !== undefined) result.expansion = frame.expansion;
+      if (frame.crossScale !== undefined) result.crossScale = frame.crossScale;
+      if (frame.lensOffset !== undefined) result.lensOffset = frame.lensOffset;
+      return result;
     },
   };
 }

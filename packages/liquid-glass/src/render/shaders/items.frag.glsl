@@ -4,17 +4,18 @@
 precision highp float;
 precision highp int;
 
-in vec2 vPoint;
-flat in vec4 vRect;
+in vec4 vPos;
+in vec2 vUv;
+flat in vec4 vGeom;
 flat in vec4 vRadii;
 flat in vec4 vPaint;
 flat in vec4 vExtra;
+flat in vec4 vSubRadii;
 flat in vec4 vInk;
-flat in int vKind;
-flat in int vClip;
-flat in float vOpacity;
-flat in float vPixel;
-flat in vec2 vBase;
+flat in vec4 vClipBox;
+flat in vec4 vClipRadii;
+flat in vec3 vBaseSigma;
+flat in ivec4 vMeta;
 
 uniform highp sampler2D uScroll;
 uniform highp sampler2D uClips;
@@ -28,36 +29,39 @@ float roundedBox(vec2 p, vec2 halfSize, vec4 radii) {
   float radius = p.x < 0.0 ? (p.y < 0.0 ? radii.x : radii.w) : (p.y < 0.0 ? radii.y : radii.z);
   radius = min(radius, min(halfSize.x, halfSize.y));
   vec2 q = abs(p) - halfSize + radius;
-  return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - radius;
+  return (q.x > 0.0 && q.y > 0.0 ? length(q) : max(q.x, q.y)) - radius;
 }
 
 float cover(float d) {
-  return clamp(0.5 - d / vPixel, 0.0, 1.0);
+  return clamp(0.5 - d * vGeom.w, 0.0, 1.0);
 }
 
 // Abramowitz-Stegun erf: the share of a Gaussian blob past a straight edge.
 float gaussianEdge(float x) {
   float a = abs(x) * 0.70710678;
   float t = 1.0 + a * (0.278393 + a * (0.230389 + a * (0.000972 + a * 0.078108)));
-  float e = 1.0 - 1.0 / (t * t * t * t);
+  float t2 = t * t;
+  float e = 1.0 - 1.0 / (t2 * t2);
   return 0.5 * (1.0 + sign(x) * e);
 }
 
 vec2 scrollOffset(int index) {
-  return texelFetch(uScroll, ivec2(index % 1024, index / 1024), 0).xy;
+  return texelFetch(uScroll, ivec2(index & 1023, index >> 10), 0).xy;
 }
 
 float clipCoverage(vec2 p) {
-  float amount = 1.0;
-  int index = vClip;
-  for (int depth = 0; depth < 8; depth += 1) {
+  float amount = cover(roundedBox(p - vClipBox.xy, vClipBox.zw, vClipRadii));
+  if (amount <= 0.0) return 0.0;
+  int index = vMeta.z;
+  for (int depth = 1; depth < 8; depth += 1) {
     if (index < 0) break;
-    ivec2 at = ivec2((index % 256) * 3, index / 256);
+    ivec2 at = ivec2((index & 255) * 3, index >> 8);
     vec4 rect = texelFetch(uClips, at, 0);
     vec4 radii = texelFetch(uClips, at + ivec2(1, 0), 0);
     vec4 link = texelFetch(uClips, at + ivec2(2, 0), 0);
-    vec2 shift = scrollOffset(int(link.x + 0.5)) - vBase;
-    amount *= cover(roundedBox(p - rect.xy - shift - rect.zw * 0.5, rect.zw * 0.5, radii));
+    vec2 shift = scrollOffset(int(link.x + 0.5)) - vBaseSigma.xy;
+    vec2 halfC = rect.zw * 0.5;
+    amount *= cover(roundedBox(p - rect.xy - shift - halfC, halfC, radii));
     if (amount <= 0.0) return 0.0;
     index = int(link.y + (link.y < 0.0 ? -0.5 : 0.5));
   }
@@ -65,40 +69,31 @@ float clipCoverage(vec2 p) {
 }
 
 void main() {
-  vec2 halfSize = vRect.zw * 0.5;
-  vec2 p = vPoint - vRect.xy - halfSize;
+  vec2 halfSize = vGeom.xy;
+  vec2 p = vPos.zw;
+  int kind = vMeta.x;
+  int flags = vMeta.w;
   vec4 color;
-  if (vKind == 1) {
-    vec2 along = clamp((vPoint - vRect.xy) / max(vRect.zw, vec2(1e-4)), 0.0, 1.0);
-    // Stay half a texel inside the source rect so filtering never reads a neighbour.
-    vec2 low = min(vPaint.xy, vPaint.zw) + vExtra.xy * 0.5;
-    vec2 high = max(vPaint.xy, vPaint.zw) - vExtra.xy * 0.5;
-    vec2 uv = clamp(mix(vPaint.xy, vPaint.zw, along), low, high);
-    color = texture(uPage, uv);
+  if (kind == 1) {
+    vec2 uv = clamp(vUv, vPaint.xy, vPaint.zw);
+    color = textureLod(uPage, uv, 0.0);
+    if (color.a <= 0.0 && color.r <= 0.0 && color.g <= 0.0 && color.b <= 0.0) discard;
     // Most bitmaps (text runs) are square: no rounded box to cover.
-    if (max(max(vRadii.x, vRadii.y), max(vRadii.z, vRadii.w)) > 0.0) color *= cover(roundedBox(p, halfSize, vRadii));
-  } else if (vKind == 2) {
+    if ((flags & 1) != 0) color *= cover(roundedBox(p, halfSize, vRadii));
+  } else if (kind == 2) {
     float outer = cover(roundedBox(p, halfSize, vRadii));
-    float spread = vExtra.y;
-    vec4 radii = vec4(
-      vRadii.x > 0.0 ? max(vRadii.x + spread, 0.0) : 0.0,
-      vRadii.y > 0.0 ? max(vRadii.y + spread, 0.0) : 0.0,
-      vRadii.z > 0.0 ? max(vRadii.z + spread, 0.0) : 0.0,
-      vRadii.w > 0.0 ? max(vRadii.w + spread, 0.0) : 0.0);
-    float d = roundedBox(p - vExtra.zw, max(halfSize + spread, vec2(0.0)), radii);
-    float shade = vExtra.x > 0.0 ? 1.0 - gaussianEdge(d / vExtra.x) : cover(d);
     // An outer shadow only shows outside the border box it belongs to.
-    color = vInk * shade * (1.0 - outer);
+    if (outer >= 1.0) discard;
+    float d = roundedBox(p - vExtra.xy, vExtra.zw, vSubRadii);
+    float shade = (flags & 2) != 0 ? 1.0 - gaussianEdge(d * vBaseSigma.z) : cover(d);
+    color = vInk * (shade * (1.0 - outer));
   } else {
     float outer = cover(roundedBox(p, halfSize, vRadii));
-    vec4 border = vExtra;
+    if (outer <= 0.0) discard;
     vec4 fill = vPaint * outer;
-    if (max(max(border.x, border.y), max(border.z, border.w)) > 0.0) {
-      vec2 innerLow = vec2(border.w, border.x);
-      vec2 innerSize = max(vRect.zw - vec2(border.y + border.w, border.x + border.z), vec2(0.0));
-      vec4 innerRadii = max(vRadii - vec4(max(border.w, border.x), max(border.x, border.y), max(border.y, border.z), max(border.z, border.w)), vec4(0.0));
-      float inner = innerSize.x > 0.0 && innerSize.y > 0.0
-        ? cover(roundedBox(vPoint - vRect.xy - innerLow - innerSize * 0.5, innerSize * 0.5, innerRadii))
+    if ((flags & 2) != 0) {
+      float inner = vExtra.z > 0.0 && vExtra.w > 0.0
+        ? cover(roundedBox(p - vExtra.xy, vExtra.zw, vSubRadii))
         : 0.0;
       vec4 ring = vInk * max(outer - inner, 0.0);
       color = ring + fill * (1.0 - ring.a);
@@ -106,6 +101,6 @@ void main() {
       color = fill;
     }
   }
-  float clipped = vClip >= 0 ? clipCoverage(vPoint) : 1.0;
-  outColor = color * (vOpacity * clipped);
+  float clipped = vMeta.y != 0 ? clipCoverage(vPos.xy) : 1.0;
+  outColor = color * (vGeom.z * clipped);
 }

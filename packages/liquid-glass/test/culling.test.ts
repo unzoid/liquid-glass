@@ -272,22 +272,25 @@ test("the page's viewport test counts the bleed, the scale, shapes past the box 
   const bleed = [20, 20, 20, 20] as const;
   expect(reachesViewport(at(10, 10), size, bleed, shapes, 0, VIEW)).toBe(true);
   expect(reachesViewport(at(10, 5000), size, bleed, shapes, 0, VIEW)).toBe(false);
-  // 10 px above the viewport: only the bleed reaches it.
-  expect(reachesViewport(at(10, -50), size, bleed, shapes, 0, VIEW)).toBe(true);
-  expect(reachesViewport(at(10, -50), size, [0, 0, 0, 0], shapes, 0, VIEW)).toBe(false);
+  // A glass body reads past its bleed. Isolate bleed with a resting thumb.
+  const thumb = [body(100, 40, { role: "thumb" })];
+  expect(reachesViewport(at(10, -50), size, bleed, thumb, 0, VIEW)).toBe(true);
+  expect(reachesViewport(at(10, -50), size, [0, 0, 0, 0], thumb, 0, VIEW)).toBe(false);
   // Scaled down by half, the same bleed covers half the distance.
-  expect(reachesViewport(at(10, -35, 0.5), size, bleed, shapes, 0, VIEW)).toBe(false);
-  expect(reachesViewport(at(10, -25, 0.5), size, bleed, shapes, 0, VIEW)).toBe(true);
+  expect(reachesViewport(at(10, -35, 0.5), size, bleed, thumb, 0, VIEW)).toBe(false);
+  expect(reachesViewport(at(10, -25, 0.5), size, bleed, thumb, 0, VIEW)).toBe(true);
   // A lens reaching 100 px past the box's right edge into the viewport from the left.
   const lens: Shape = {
     ...body(100, 40, { role: "lens" }),
     rect: { x: 100, y: 0, width: 100, height: 40 },
   };
-  expect(reachesViewport(at(-150, 10), size, [0, 0, 0, 0], [lens], 0, VIEW)).toBe(true);
-  expect(reachesViewport(at(-150, 10), size, [0, 0, 0, 0], shapes, 0, VIEW)).toBe(false);
-  // Frost reads well past the shapes.
-  expect(reachesViewport(at(10, -60), size, [0, 0, 0, 0], shapes, 0, VIEW)).toBe(false);
-  expect(reachesViewport(at(10, -60), size, [0, 0, 0, 0], shapes, 10, VIEW)).toBe(true);
+  expect(reachesViewport(at(-180, 10), size, [0, 0, 0, 0], [lens], 0, VIEW)).toBe(true);
+  expect(reachesViewport(at(-180, 10), size, [0, 0, 0, 0], shapes, 0, VIEW)).toBe(false);
+  // A reflection reaches 60 px out, scaled with the body. Frost adds its own reach.
+  expect(reachesViewport(at(10, -95), size, [0, 0, 0, 0], shapes, 0, VIEW)).toBe(true);
+  expect(reachesViewport(at(10, -55, 0.5), size, [0, 0, 0, 0], shapes, 0, VIEW)).toBe(false);
+  expect(reachesViewport(at(10, -120), size, [0, 0, 0, 0], shapes, 0, VIEW)).toBe(false);
+  expect(reachesViewport(at(10, -120), size, [0, 0, 0, 0], shapes, 10, VIEW)).toBe(true);
 });
 
 test("renderer.reset() clears scene state so a pooled worker serves a new scene cleanly", () => {

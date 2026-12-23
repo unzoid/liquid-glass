@@ -1,4 +1,4 @@
-import type { RefObject } from "react";
+import { useRef, type RefObject } from "react";
 import { glideStyle, useGlassScene, useIsomorphicLayoutEffect } from "./hooks";
 import type { PanelGeometry } from "./panel-morph";
 import { useGlassTransition } from "./transition";
@@ -28,6 +28,26 @@ export function usePanelTransition({
   onClosed: () => void;
 }) {
   const scene = useGlassScene();
+  const applied = useRef<{
+    innerOpacity: string | null;
+    nodeTransform: string | null;
+    nodeOpacity: string | null;
+    sourceHidden: boolean | null;
+    sourceOpacity: string | null;
+  }>({
+    innerOpacity: null,
+    nodeTransform: null,
+    nodeOpacity: null,
+    sourceHidden: null,
+    sourceOpacity: null,
+  });
+  useIsomorphicLayoutEffect(() => {
+    applied.current.innerOpacity = null;
+    applied.current.nodeTransform = null;
+    applied.current.nodeOpacity = null;
+    applied.current.sourceHidden = null;
+    applied.current.sourceOpacity = null;
+  }, [enabled, open, replace]);
   useIsomorphicLayoutEffect(() => {
     const source = trigger.current;
     if (!source || !enabled || !replace) return;
@@ -60,14 +80,34 @@ export function usePanelTransition({
     (v) => {
       const node = panel.current;
       if (!node) return;
+      const last = applied.current;
       const { transform, opacity } = panelFrame(v);
-      if (inner.current)
-        glideStyle(scene, inner.current, { opacity: String(contentFrame(v).opacity) });
-      glideStyle(scene, node, { transform: v === 1 ? "" : transform, opacity: String(opacity) });
+      if (inner.current) {
+        const nextInnerOpacity = String(contentFrame(v).opacity);
+        if (nextInnerOpacity !== last.innerOpacity) {
+          last.innerOpacity = nextInnerOpacity;
+          glideStyle(scene, inner.current, { opacity: nextInnerOpacity });
+        }
+      }
+      const nextNodeTransform = v === 1 ? "" : transform;
+      const nextNodeOpacity = String(opacity);
+      if (nextNodeTransform !== last.nodeTransform || nextNodeOpacity !== last.nodeOpacity) {
+        last.nodeTransform = nextNodeTransform;
+        last.nodeOpacity = nextNodeOpacity;
+        glideStyle(scene, node, { transform: nextNodeTransform, opacity: nextNodeOpacity });
+      }
       const source = trigger.current;
       if (replace && source) {
-        source.toggleAttribute("data-lg-hidden", opacity === 1);
-        source.style.setProperty("--_lg-source-opacity", String(1 - opacity));
+        const hidden = opacity === 1;
+        if (hidden !== last.sourceHidden) {
+          last.sourceHidden = hidden;
+          source.toggleAttribute("data-lg-hidden", hidden);
+        }
+        const nextSourceOpacity = String(1 - opacity);
+        if (nextSourceOpacity !== last.sourceOpacity) {
+          last.sourceOpacity = nextSourceOpacity;
+          source.style.setProperty("--_lg-source-opacity", nextSourceOpacity);
+        }
       }
     },
     {

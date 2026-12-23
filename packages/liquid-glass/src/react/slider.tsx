@@ -7,10 +7,12 @@ import type { SliderRange } from "../motion/range";
 import { placeThumb, sliderFill, useThumbStage } from "./thumb-stage";
 import {
   capturePointer,
+  containerBasis,
   fitFace,
   pointIn,
+  pointInBasis,
   prefersReducedMotion,
-  rectIn,
+  rectInBasis,
   useControllable,
   useDragPad,
   useGlassEngine,
@@ -19,6 +21,7 @@ import {
   useIsomorphicLayoutEffect,
   useMergedRef,
   useSurfaceMotion,
+  type ContainerBasis,
 } from "./hooks";
 
 export interface GlassSliderProps extends Omit<
@@ -142,6 +145,7 @@ export function GlassSlider({
     [engine],
   );
   const pointer = useRef<number | null>(null);
+  const pointerBasis = useRef<ContainerBasis | null>(null);
   const grab = useRef<{
     x: number;
     fraction: number;
@@ -157,10 +161,11 @@ export function GlassSlider({
   useIsomorphicLayoutEffect(() => {
     latest.current = shown;
   }, [latest, shown]);
-  const applied = useRef<{ face: number; position: number | null; pull: number }>({
+  const applied = useRef<{ face: number; position: number | null; pull: number; fill: number }>({
     face: NaN,
     position: null,
     pull: 0,
+    fill: NaN,
   });
   // The rail's width, kept by a resize observer rather than read every frame.
   const railWidth = useRef(0);
@@ -196,14 +201,20 @@ export function GlassSlider({
         }
         if (fill.current) {
           const filled = sliderFill(width + stretch, half, progress);
+          const scaleX = filled / (length + stretch);
           // The fill is also the texture under the glass. An animation over it
           // would make capture sample a position from an earlier tick.
-          fill.current.style.transform = `scaleX(${filled / (length + stretch)})`;
+          if (scaleX !== applied.current.fill) {
+            applied.current.fill = scaleX;
+            fill.current.style.transform = `scaleX(${scaleX})`;
+          }
         }
         const opacity = 1 - frame.progress;
         if (face.current && opacity !== applied.current.face)
           scene.glide(face.current, { opacity: String(opacity) });
-        applied.current = { position, face: opacity, pull: frame.pull };
+        applied.current.position = position;
+        applied.current.face = opacity;
+        applied.current.pull = frame.pull;
         const base = dir === 1 ? 0 : width;
         const travel =
           dir * (progress * width + frame.pull * (engine.slider.drift + engine.slider.stretch / 2));
@@ -268,13 +279,14 @@ export function GlassSlider({
     setValue(next);
   };
 
-  const press = (x: number): boolean => {
+  const press = (x: number, basis?: ContainerBasis): boolean => {
     if (disabled || !root || !rail.current || !thumb || grab.current) return false;
-    const rect = rectIn(rail.current, root);
+    const rootBasis = basis ?? containerBasis(root);
+    const rect = rectInBasis(rail.current, rootBasis);
     if (rect.width <= 0) return false;
     const rtl = getComputedStyle(root).direction === "rtl";
     direction.current = rtl ? -1 : 1;
-    const bounds = rectIn(face.current ?? thumb, root);
+    const bounds = rectInBasis(face.current ?? thumb, rootBasis);
     const onThumb = Math.abs(x - bounds.x - bounds.width / 2) <= Math.max(24, bounds.width / 2);
     // Grabbing the edge of a thumb must not change its value. A press on
     // the bare track still seeks directly to the chosen value.
@@ -326,6 +338,7 @@ export function GlassSlider({
       if (projected !== null) change(valueAt(projected, 1, range));
     }
     pointer.current = null;
+    pointerBasis.current = null;
     grab.current = null;
     excess.current = 0;
     machine?.release(now);
@@ -404,15 +417,20 @@ export function GlassSlider({
           return;
         // Touches on iOS go to the 120 Hz pad laid over the slider.
         if (padded && event.pointerType === "touch") return;
-        if (!press(pointIn(event, root).x)) return;
+        const basis = containerBasis(root);
+        if (!press(pointInBasis(event, basis).x, basis)) return;
         pointer.current = event.pointerId;
+        pointerBasis.current = basis;
         capturePointer(root, event.pointerId);
         // Keep focus on the thumb, and no text selection while dragging.
         event.preventDefault();
       }}
       onPointerMove={(event) => {
         onPointerMove?.(event);
-        if (event.pointerId === pointer.current && root) drag(pointIn(event, root).x);
+        if (event.pointerId === pointer.current && root) {
+          const basis = pointerBasis.current;
+          drag(basis ? pointInBasis(event, basis).x : pointIn(event, root).x);
+        }
       }}
       onPointerUp={(event) => {
         onPointerUp?.(event);

@@ -80,6 +80,7 @@ export class Ledger {
 
   /** A bitmap became ready (or changed size): send the drafts that were waiting for it. */
   ready(resource: Resource): void {
+    if (resource.waiting.size === 0) return;
     const keys = [...resource.waiting];
     resource.waiting.clear();
     for (const key of keys) {
@@ -94,17 +95,17 @@ export class Ledger {
       if (draft.res.state === "pending") draft.res.waiting.add(draft.key);
       return;
     }
-    const item = toItem(draft);
     const previous = this.sent.get(draft.key);
-    if (previous && itemEqual(previous, item)) return;
+    if (previous && draftMatchesItem(previous, draft)) return;
+    const item = toItem(draft);
     this.sent.set(draft.key, item);
     this.upserts.set(draft.key, item);
     this.removes.delete(draft.key);
   }
 
   take(): { upsert: Item[]; remove: number[] } {
-    const upsert = [...this.upserts.values()];
-    const remove = [...this.removes];
+    const upsert = this.upserts.size ? [...this.upserts.values()] : [];
+    const remove = this.removes.size ? [...this.removes] : [];
     this.upserts.clear();
     this.removes.clear();
     return { upsert, remove };
@@ -119,7 +120,25 @@ export class Ledger {
 }
 
 function toItem(draft: Draft): Item {
-  const base = {
+  if (draft.kind === "box") {
+    return {
+      kind: "box",
+      key: draft.key,
+      owner: draft.owner,
+      order: draft.order,
+      scroller: draft.scroller,
+      clip: draft.clip,
+      opacity: draft.opacity,
+      rect: draft.rect,
+      radii: draft.radii,
+      fill: draft.fill,
+      border: draft.border,
+      borderColor: draft.borderColor,
+      shadows: draft.shadows,
+    };
+  }
+  return {
+    kind: "bitmap",
     key: draft.key,
     owner: draft.owner,
     order: draft.order,
@@ -128,23 +147,14 @@ function toItem(draft: Draft): Item {
     opacity: draft.opacity,
     rect: draft.rect,
     radii: draft.radii,
+    bitmap: draft.res.bitmap,
+    source: draft.source,
   };
-  if (draft.kind === "box") {
-    return {
-      kind: "box",
-      ...base,
-      fill: draft.fill,
-      border: draft.border,
-      borderColor: draft.borderColor,
-      shadows: draft.shadows,
-    };
-  }
-  return { kind: "bitmap", ...base, bitmap: draft.res.bitmap, source: draft.source };
 }
 
 const near = (a: number, b: number) => Math.abs(a - b) < 1e-3;
 
-function itemEqual(a: Item, b: Item): boolean {
+function draftMatchesItem(a: Item, b: Draft): boolean {
   if (
     a.kind !== b.kind ||
     a.owner !== b.owner ||
@@ -155,14 +165,21 @@ function itemEqual(a: Item, b: Item): boolean {
     !near(a.rect.x, b.rect.x) ||
     !near(a.rect.y, b.rect.y) ||
     !near(a.rect.width, b.rect.width) ||
-    !near(a.rect.height, b.rect.height) ||
-    a.radii.some((r, i) => !near(r, b.radii[i] ?? 0))
+    !near(a.rect.height, b.rect.height)
+  ) {
+    return false;
+  }
+  const ar = a.radii;
+  const br = b.radii;
+  if (
+    ar !== br &&
+    (!near(ar[0], br[0]) || !near(ar[1], br[1]) || !near(ar[2], br[2]) || !near(ar[3], br[3]))
   ) {
     return false;
   }
   if (a.kind === "bitmap" && b.kind === "bitmap") {
     return (
-      a.bitmap === b.bitmap &&
+      a.bitmap === b.res.bitmap &&
       near(a.source.x, b.source.x) &&
       near(a.source.y, b.source.y) &&
       near(a.source.width, b.source.width) &&
@@ -170,23 +187,42 @@ function itemEqual(a: Item, b: Item): boolean {
     );
   }
   if (a.kind === "box" && b.kind === "box") {
-    return (
-      a.fill.every((c, i) => c === b.fill[i]) &&
-      a.borderColor.every((c, i) => c === b.borderColor[i]) &&
-      a.border.every((w, i) => near(w, b.border[i] ?? 0)) &&
-      a.shadows.length === b.shadows.length &&
-      a.shadows.every((s, i) => {
-        const t = b.shadows[i];
-        return (
-          !!t &&
-          s.x === t.x &&
-          s.y === t.y &&
-          s.blur === t.blur &&
-          s.spread === t.spread &&
-          s.color.every((c, j) => c === t.color[j])
-        );
-      })
-    );
+    const af = a.fill;
+    const bf = b.fill;
+    if (af !== bf && (af[0] !== bf[0] || af[1] !== bf[1] || af[2] !== bf[2] || af[3] !== bf[3]))
+      return false;
+    const ac = a.borderColor;
+    const bc = b.borderColor;
+    if (ac !== bc && (ac[0] !== bc[0] || ac[1] !== bc[1] || ac[2] !== bc[2] || ac[3] !== bc[3]))
+      return false;
+    const ab = a.border;
+    const bb = b.border;
+    if (
+      ab !== bb &&
+      (!near(ab[0], bb[0]) || !near(ab[1], bb[1]) || !near(ab[2], bb[2]) || !near(ab[3], bb[3]))
+    )
+      return false;
+    const as = a.shadows;
+    const bs = b.shadows;
+    if (as === bs) return true;
+    if (as.length !== bs.length) return false;
+    for (let i = 0; i < as.length; i += 1) {
+      const s = as[i]!;
+      const t = bs[i]!;
+      if (
+        s.x !== t.x ||
+        s.y !== t.y ||
+        s.blur !== t.blur ||
+        s.spread !== t.spread ||
+        s.color[0] !== t.color[0] ||
+        s.color[1] !== t.color[1] ||
+        s.color[2] !== t.color[2] ||
+        s.color[3] !== t.color[3]
+      ) {
+        return false;
+      }
+    }
+    return true;
   }
   return false;
 }

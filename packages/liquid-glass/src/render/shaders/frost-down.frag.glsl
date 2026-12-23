@@ -16,26 +16,24 @@ uniform float uGamma;
 out vec4 outColor;
 
 void main() {
-  vec2 origin = (gl_FragCoord.xy - 0.5) * uCell;
-  // The samples lie on a grid: each column's u and each row's v, worked out once.
-  float columns[8];
-  float rows[8];
-  for (int i = 0; i < 8; i += 1) {
-    if (i >= uTaps) break;
-    vec2 uv = (origin + (vec2(float(i)) + 0.5) / float(uTaps) * uCell) / uSourceSize;
-    columns[i] = uv.x;
-    rows[i] = uv.y;
-  }
+  vec2 invSource = 1.0 / uSourceSize;
+  float fTaps = float(uTaps);
+  vec2 stepUv = (uCell / fTaps) * invSource;
+  vec2 startUv = (gl_FragCoord.xy - 0.5) * uCell * invSource + 0.5 * stepUv;
   vec3 gamma = vec3(uGamma);
   vec3 sum = vec3(0.0);
+  float v = startUv.y;
   for (int y = 0; y < 8; y += 1) {
     if (y >= uTaps) break;
+    float u = startUv.x;
     for (int x = 0; x < 8; x += 1) {
       if (x >= uTaps) break;
-      vec4 texel = texture(uSource, vec2(columns[x], rows[y]));
-      sum += pow(max(texel.rgb, vec3(0.0)), gamma);
+      vec3 texel = textureLod(uSource, vec2(u, v), 0.0).rgb;
+      sum += pow(max(texel, vec3(0.0)), gamma);
+      u += stepUv.x;
     }
+    v += stepUv.y;
   }
   // Glass reads only the frost's color, so its alpha stays opaque.
-  outColor = vec4(sum / float(uTaps * uTaps), 1.0);
+  outColor = vec4(sum * (1.0 / (fTaps * fTaps)), 1.0);
 }

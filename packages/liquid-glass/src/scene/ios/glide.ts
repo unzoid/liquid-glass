@@ -77,11 +77,14 @@ interface Track {
 }
 
 export const writeInline = (element: HTMLElement, style: GlideStyle) => {
-  if (style.transform !== undefined) element.style.transform = style.transform;
-  if (style.opacity !== undefined) element.style.opacity = style.opacity;
-  if (style.translate !== undefined) element.style.translate = style.translate;
-  if (style.scale !== undefined) element.style.scale = style.scale;
-  if (style.clipPath !== undefined) element.style.clipPath = style.clipPath;
+  const s = element.style;
+  if (style.transform !== undefined && s.transform !== style.transform)
+    s.transform = style.transform;
+  if (style.opacity !== undefined && s.opacity !== style.opacity) s.opacity = style.opacity;
+  if (style.translate !== undefined && s.translate !== style.translate)
+    s.translate = style.translate;
+  if (style.scale !== undefined && s.scale !== style.scale) s.scale = style.scale;
+  if (style.clipPath !== undefined && s.clipPath !== style.clipPath) s.clipPath = style.clipPath;
 };
 
 /** Styles written inline and nothing more: everywhere the page paints every display frame. */
@@ -101,20 +104,36 @@ const median = (values: readonly number[]): number =>
 
 /** The keyframes that play `samples` back, or null when they hold one value throughout. */
 export function glideKeyframes(samples: readonly Sample[]): Keyframe[] | null {
-  const first = samples[0];
-  const last = samples.at(-1);
-  if (!first || !last || !(last.at > first.at)) return null;
-  const varying = properties.filter(
-    (key) =>
-      first.style[key] !== undefined && samples.some((s) => s.style[key] !== first.style[key]),
-  );
+  const count = samples.length;
+  if (count < 2) return null;
+  const first = samples[0]!;
+  const last = samples[count - 1]!;
+  if (!(last.at > first.at)) return null;
+  const varying: (typeof properties)[number][] = [];
+  for (let p = 0; p < properties.length; p += 1) {
+    const key = properties[p]!;
+    const initial = first.style[key];
+    if (initial === undefined) continue;
+    for (let i = 1; i < count; i += 1) {
+      if (samples[i]!.style[key] !== initial) {
+        varying.push(key);
+        break;
+      }
+    }
+  }
   if (!varying.length) return null;
   const span = last.at - first.at;
-  return samples.map((s) => {
+  const frames: Keyframe[] = [];
+  for (let i = 0; i < count; i += 1) {
+    const s = samples[i]!;
     const frame: Keyframe = { offset: (s.at - first.at) / span };
-    for (const key of varying) frame[key] = s.style[key] || (key === "opacity" ? "1" : "none");
-    return frame;
-  });
+    for (let v = 0; v < varying.length; v += 1) {
+      const key = varying[v]!;
+      frame[key] = s.style[key] || (key === "opacity" ? "1" : "none");
+    }
+    frames.push(frame);
+  }
+  return frames;
 }
 
 /** `view` is the window of an iOS page (where `GestureEvent` exists). */
@@ -223,9 +242,19 @@ export function createGlide(view: Window, settled?: (element: HTMLElement) => vo
         tracks.set(element, track);
       }
       const last = track.samples.at(-1);
+      if (last) {
+        const prev = last.style;
+        if (
+          (style.transform === undefined || style.transform === prev.transform) &&
+          (style.opacity === undefined || style.opacity === prev.opacity) &&
+          (style.translate === undefined || style.translate === prev.translate) &&
+          (style.scale === undefined || style.scale === prev.scale) &&
+          (style.clipPath === undefined || style.clipPath === prev.clipPath)
+        )
+          return;
+      }
       const next = last ? { ...last.style, ...style } : { ...style };
       if (last) {
-        if (properties.every((key) => last.style[key] === next[key])) return;
         if (at <= last.at) {
           track.stale = true;
           // Written twice in one tick: the later value is the tick's.

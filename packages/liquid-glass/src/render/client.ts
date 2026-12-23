@@ -10,6 +10,11 @@ import type { Telemetry } from "../scene/telemetry";
 import { isAppleTouchDevice } from "../scene/ios/detect";
 import RenderWorker from "./worker.ts?worker&inline";
 
+const EMPTY_SCROLL = new Float32Array(0);
+const EMPTY_SURFACES: FrameUpdate["surfaces"] = [];
+const EMPTY_OFFSCREEN: FrameUpdate["offscreen"] = [];
+const EMPTY_VIEWPORT = { width: 0, height: 0, dpr: 1 };
+
 const supported = (): boolean =>
   typeof Worker !== "undefined" &&
   typeof OffscreenCanvas !== "undefined" &&
@@ -146,6 +151,25 @@ export function createRenderClient(options: {
   const backdropListeners = new Set<(readings: readonly BackdropReading[]) => void>();
   /** Sequences posted and not yet presented, oldest first. The worker may skip some. */
   const pending: number[] = [];
+  const frameEnvelope: {
+    type: "frame";
+    trace: boolean;
+    sequence: number;
+    time: number;
+    viewport: FrameUpdate["viewport"];
+    scroll: Float32Array;
+    surfaces: FrameUpdate["surfaces"];
+    offscreen: FrameUpdate["offscreen"];
+  } = {
+    type: "frame",
+    trace: false,
+    sequence: 0,
+    time: 0,
+    viewport: EMPTY_VIEWPORT,
+    scroll: EMPTY_SCROLL,
+    surfaces: EMPTY_SURFACES,
+    offscreen: EMPTY_OFFSCREEN,
+  };
   let worker: Worker | null = null;
   let failed = false;
   let ready = false;
@@ -153,11 +177,14 @@ export function createRenderClient(options: {
   let unwatchTelemetry: (() => void) | null = null;
   let detachListeners: (() => void) | null = null;
   let watchdog: ReturnType<typeof setTimeout> | undefined;
+  let waitingSince = 0;
 
   const fail = (message: string) => {
     if (failed) return;
     failed = true;
     clearTimeout(watchdog);
+    watchdog = undefined;
+    waitingSince = 0;
     pending.length = 0;
     detachListeners?.();
     detachListeners = null;
@@ -166,9 +193,24 @@ export function createRenderClient(options: {
     options.onError(message);
   };
 
+  const onWatchdog = () => {
+    watchdog = undefined;
+    if (waitingSince === 0 || failed) return;
+    const elapsed = performance.now() - waitingSince;
+    if (elapsed >= RESPONSE_TIMEOUT_MS) {
+      fail("The glass worker stopped responding");
+      return;
+    }
+    watchdog = setTimeout(onWatchdog, RESPONSE_TIMEOUT_MS - elapsed);
+  };
+
   const expectResponse = () => {
-    clearTimeout(watchdog);
-    watchdog = setTimeout(() => fail("The glass worker stopped responding"), RESPONSE_TIMEOUT_MS);
+    waitingSince = performance.now();
+    if (watchdog === undefined) watchdog = setTimeout(onWatchdog, RESPONSE_TIMEOUT_MS);
+  };
+
+  const clearResponse = () => {
+    waitingSince = 0;
   };
 
   const post = (message: PageMessage, transfer: Transferable[] = []) => {
@@ -215,7 +257,7 @@ export function createRenderClient(options: {
           case "presented": {
             while (pending.length && (pending[0] ?? Infinity) <= message.sequence) pending.shift();
             if (pending.length) expectResponse();
-            else clearTimeout(watchdog);
+            else clearResponse();
             // The worker stamps time on its own clock; bring it onto the page's.
             const at = message.at - performance.timeOrigin;
             for (const listener of listeners) listener(message.sequence, at);
@@ -239,6 +281,8 @@ export function createRenderClient(options: {
             return;
           case "ready":
             clearTimeout(watchdog);
+            watchdog = undefined;
+            waitingSince = 0;
             ready = true;
             markReady();
             options.onReady();
@@ -295,8 +339,21 @@ export function createRenderClient(options: {
       }
     },
     frame(frame) {
-      const message: FrameUpdate = { type: "frame", ...frame };
-      if (post(options.telemetry.tracing ? { ...message, trace: true } : message)) {
+      const tracing = options.telemetry.tracing;
+      frameEnvelope.sequence = frame.sequence;
+      frameEnvelope.time = frame.time;
+      frameEnvelope.viewport = frame.viewport;
+      frameEnvelope.scroll = frame.scroll;
+      frameEnvelope.surfaces = frame.surfaces;
+      frameEnvelope.offscreen = frame.offscreen;
+      frameEnvelope.trace = tracing;
+      const sent = post(frameEnvelope);
+      // Release references immediately after synchronous structured clone so idle frames don't retain arrays.
+      frameEnvelope.viewport = EMPTY_VIEWPORT;
+      frameEnvelope.scroll = EMPTY_SCROLL;
+      frameEnvelope.surfaces = EMPTY_SURFACES;
+      frameEnvelope.offscreen = EMPTY_OFFSCREEN;
+      if (sent) {
         if (!pending.length) expectResponse();
         pending.push(frame.sequence);
       }
@@ -319,6 +376,8 @@ export function createRenderClient(options: {
     },
     dispose() {
       clearTimeout(watchdog);
+      watchdog = undefined;
+      waitingSince = 0;
       const closing = worker;
       const canRecycle = closing !== null && !failed && ready && warm === null;
       detachListeners?.();

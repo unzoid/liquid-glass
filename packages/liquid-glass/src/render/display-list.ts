@@ -261,7 +261,9 @@ export class DisplayList {
         const shadow = item.shadows[s];
         if (shadow && shadow.color[3] > 0) count += 1;
       }
-      const bordered = item.border.some((width) => width > 0) && item.borderColor[3] > 0;
+      const b = item.border;
+      const bordered =
+        (b[0] > 0 || b[1] > 0 || b[2] > 0 || b[3] > 0) && item.borderColor[3] > 0;
       const drawBox = item.fill[3] > 0 || bordered;
       if (drawBox) count += 1;
       if (count !== slot.count) return false;
@@ -401,29 +403,32 @@ export class DisplayList {
     }
     const own = this.ownOffsets;
     const out = this.offsets;
-    const done = this.resolved;
     for (let index = 0; index + 2 < scroll.length; index += 3) {
       const at = this.scrollerIndex.get(scroll[index] ?? -1);
       if (at === undefined) continue;
       own[at * 2] = -(scroll[index + 1] ?? 0);
       own[at * 2 + 1] = -(scroll[index + 2] ?? 0);
     }
-    const resolve = (index: number, guard: number): void => {
-      if (done[index]) return;
-      const parent = this.scrollerParent[index] ?? -1;
-      let upX = 0;
-      let upY = 0;
-      if (parent >= 0 && parent !== index && guard < 64) {
-        resolve(parent, guard + 1);
-        upX = out[parent * 4] ?? 0;
-        upY = out[parent * 4 + 1] ?? 0;
-      }
-      out[index * 4] = (own[index * 2] ?? 0) + upX;
-      out[index * 4 + 1] = (own[index * 2 + 1] ?? 0) + upY;
-      done[index] = 1;
-    };
-    for (let index = 0; index < count; index += 1) resolve(index, 0);
+    for (let index = 0; index < count; index += 1) this.resolveScroller(index, 0);
     return out;
+  }
+
+  private resolveScroller(index: number, guard: number): void {
+    const done = this.resolved;
+    if (done[index]) return;
+    const parent = this.scrollerParent[index] ?? -1;
+    let upX = 0;
+    let upY = 0;
+    const out = this.offsets;
+    if (parent >= 0 && parent !== index && guard < 64) {
+      this.resolveScroller(parent, guard + 1);
+      upX = out[parent * 4] ?? 0;
+      upY = out[parent * 4 + 1] ?? 0;
+    }
+    const own = this.ownOffsets;
+    out[index * 4] = (own[index * 2] ?? 0) + upX;
+    out[index * 4 + 1] = (own[index * 2 + 1] ?? 0) + upY;
+    done[index] = 1;
   }
 
   /** Index of the scroller whose movement an owner's surface already shows by moving. */
@@ -661,7 +666,9 @@ export class DisplayList {
           this.writeShadow(data, cursor, item, s);
           cursor += 1;
         }
-        const bordered = item.border.some((width) => width > 0) && item.borderColor[3] > 0;
+        const b = item.border;
+        const bordered =
+          (b[0] > 0 || b[1] > 0 || b[2] > 0 || b[3] > 0) && item.borderColor[3] > 0;
         if (item.fill[3] > 0 || bordered) {
           this.writeBox(data, cursor, item);
           cursor += 1;

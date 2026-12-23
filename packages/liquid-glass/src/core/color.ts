@@ -34,16 +34,35 @@ const unit = (text: string | undefined): number =>
       ? Number.parseFloat(text) / 100
       : Number.parseFloat(text);
 
-function parseHex(hex: string): Rgba | null {
-  if (hex.length !== 3 && hex.length !== 4 && hex.length !== 6 && hex.length !== 8) return null;
-  const full = hex.length <= 4 ? [...hex].map((digit) => digit + digit).join("") : hex;
-  const byte = (at: number) => Number.parseInt(full.slice(at * 2, at * 2 + 2), 16) / 255;
-  return [byte(0), byte(1), byte(2), full.length === 8 ? byte(3) : 1];
+function hexNibble(code: number): number {
+  if (code >= 48 && code <= 57) return code - 48;
+  if (code >= 65 && code <= 70) return code - 55;
+  return code - 87;
 }
 
-function finite(color: Rgba): Rgba | null {
-  return color.every(Number.isFinite)
-    ? [clamp01(color[0]), clamp01(color[1]), clamp01(color[2]), clamp01(color[3])]
+function parseHex(hex: string): Rgba | null {
+  const len = hex.length;
+  if (len === 3 || len === 4) {
+    const r = hexNibble(hex.charCodeAt(0));
+    const g = hexNibble(hex.charCodeAt(1));
+    const b = hexNibble(hex.charCodeAt(2));
+    const a = len === 4 ? (hexNibble(hex.charCodeAt(3)) * 17) / 255 : 1;
+    return [(r * 17) / 255, (g * 17) / 255, (b * 17) / 255, a];
+  }
+  if (len === 6 || len === 8) {
+    const r = (hexNibble(hex.charCodeAt(0)) << 4) | hexNibble(hex.charCodeAt(1));
+    const g = (hexNibble(hex.charCodeAt(2)) << 4) | hexNibble(hex.charCodeAt(3));
+    const b = (hexNibble(hex.charCodeAt(4)) << 4) | hexNibble(hex.charCodeAt(5));
+    const a =
+      len === 8 ? ((hexNibble(hex.charCodeAt(6)) << 4) | hexNibble(hex.charCodeAt(7))) / 255 : 1;
+    return [r / 255, g / 255, b / 255, a];
+  }
+  return null;
+}
+
+function finiteRgba(r: number, g: number, b: number, a: number): Rgba | null {
+  return Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) && Number.isFinite(a)
+    ? [clamp01(r), clamp01(g), clamp01(b), clamp01(a)]
     : null;
 }
 
@@ -51,16 +70,16 @@ function parseFast(css: string): Rgba | null | undefined {
   if (css === "transparent" || css === "rgba(0, 0, 0, 0)") return TRANSPARENT;
   const rgb = RGB.exec(css);
   if (rgb)
-    return finite([
+    return finiteRgba(
       channel(rgb[1] ?? ""),
       channel(rgb[2] ?? ""),
       channel(rgb[3] ?? ""),
       unit(rgb[4]),
-    ]);
+    );
   const hex = HEX.exec(css);
   if (hex) return parseHex(hex[1] ?? "");
   const srgb = SRGB.exec(css);
-  if (srgb) return finite([unit(srgb[1]), unit(srgb[2]), unit(srgb[3]), unit(srgb[4])]);
+  if (srgb) return finiteRgba(unit(srgb[1]), unit(srgb[2]), unit(srgb[3]), unit(srgb[4]));
   return undefined;
 }
 

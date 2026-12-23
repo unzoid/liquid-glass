@@ -1,8 +1,25 @@
 import type { Radii, Rect, Shape } from "../protocol";
-import { clamp, fitRadii, fromBox, scaleRadii } from "../core/geometry";
-import { createSpring, springSet, springTo, stepSpring } from "../core/spring";
+import { clamp, fitRadii, scaleRadii } from "../core/geometry";
+import { createSpring, springSet, springTo, stepSpring, type Spring } from "../core/spring";
 import { press as config } from "./constants";
 import { shape } from "./shape";
+
+const LIGHT_ON = { response: 0.1, dampingRatio: 1 } as const;
+const LIGHT_OFF = { response: 0.5, dampingRatio: 1 } as const;
+
+function pullAmount(p: number, start: number, length: number, limit: number, threshold: number) {
+  const travel = p - start;
+  const inside = clamp(p, 0, length) - clamp(start, 0, length);
+  return (
+    Math.sign(travel) *
+    Math.min(limit / Math.max(1, length), (Math.abs(travel) - 0.75 * Math.abs(inside)) / threshold)
+  );
+}
+
+function settleAxis(axis: Spring, unit: number) {
+  if (Math.abs(axis.value - axis.target) * unit < 0.01 && Math.abs(axis.velocity) * unit < 0.2)
+    springSet(axis, axis.target);
+}
 
 export interface PressOptions {
   /** Scale at full press. Default: from the button's dimensions. */
@@ -57,35 +74,24 @@ export function createPressMachine(options: PressOptions = {}): PressMachine {
   let spec = flexSize(width, height);
   let held = false,
     sampled = false;
-  let origin = { x: 0, y: 0 };
+  let originX = 0,
+    originY = 0;
   const growth = createSpring(1);
   const x = createSpring(),
     y = createSpring(),
     strain = createSpring(),
     light = createSpring();
-  const channels = [growth, x, y, strain, light];
   const limit = options.pullLimit ?? config.pullLimit;
   const reduced = () => options.reducedMotion?.() ?? false;
-  function target(active: boolean, point = origin) {
+  function target(active: boolean, px = originX, py = originY) {
     const spring = active ? spec.tracking : spec.release;
-    function amount(p: number, start: number, length: number) {
-      const travel = p - start;
-      const inside = clamp(p, 0, length) - clamp(start, 0, length);
-      return (
-        Math.sign(travel) *
-        Math.min(
-          limit / Math.max(1, length),
-          (Math.abs(travel) - 0.75 * Math.abs(inside)) / spec.threshold,
-        )
-      );
-    }
-    const dx = amount(point.x, origin.x, width);
-    const dy = amount(point.y, origin.y, height);
+    const dx = pullAmount(px, originX, width, limit, spec.threshold);
+    const dy = pullAmount(py, originY, height, limit, spec.threshold);
     springTo(growth, active ? (options.scale ?? spec.scale) : 1, spring);
     springTo(x, dx * width, spring);
     springTo(y, dy * height, spring);
     springTo(strain, Math.abs(dx) - Math.abs(dy), spring);
-    springTo(light, Number(active), { response: active ? 0.1 : 0.5, dampingRatio: 1 });
+    springTo(light, Number(active), active ? LIGHT_ON : LIGHT_OFF);
   }
   return {
     get pressed() {
@@ -99,13 +105,14 @@ export function createPressMachine(options: PressOptions = {}): PressMachine {
       if (held) target(true);
     },
     press(point) {
-      origin = point ?? { x: width / 2, y: height / 2 };
+      originX = point ? point.x : width / 2;
+      originY = point ? point.y : height / 2;
       sampled = false;
       held = true;
       target(true);
     },
     move(point) {
-      if (held && !reduced()) target(true, point);
+      if (held && !reduced()) target(true, point.x, point.y);
     },
     release() {
       if (!held) return;
@@ -114,9 +121,17 @@ export function createPressMachine(options: PressOptions = {}): PressMachine {
     },
     advance(dt) {
       if (reduced()) {
-        for (const s of channels) springSet(s, s === growth ? 1 : s === light ? Number(held) : 0);
+        springSet(growth, 1);
+        springSet(x, 0);
+        springSet(y, 0);
+        springSet(strain, 0);
+        springSet(light, Number(held));
       } else {
-        for (const s of channels) stepSpring(s, dt);
+        stepSpring(growth, dt);
+        stepSpring(x, dt);
+        stepSpring(y, dt);
+        stepSpring(strain, dt);
+        stepSpring(light, dt);
         if (!sampled && dt > 0) {
           sampled = true;
           if (!held && light.target) target(false);
@@ -126,31 +141,29 @@ export function createPressMachine(options: PressOptions = {}): PressMachine {
       // return to rest together, even on a large surface.
       if (!held && sampled) {
         const extent = Math.max(width, height);
-        for (const axis of [x, y, growth, strain]) {
-          const unit = axis === x || axis === y ? 1 : extent;
-          if (
-            Math.abs(axis.value - axis.target) * unit < 0.01 &&
-            Math.abs(axis.velocity) * unit < 0.2
-          )
-            springSet(axis, axis.target);
-        }
+        settleAxis(x, 1);
+        settleAxis(y, 1);
+        settleAxis(growth, extent);
+        settleAxis(strain, extent);
       }
       const scale = growth.value;
       const sx = Math.max(0.01, scale + strain.value);
       const sy = Math.max(0.01, scale - strain.value);
-      const body = fromBox({
-        x: width / 2 + x.value * sx,
-        y: height / 2 + y.value * sy,
-        width: width * sx,
-        height: height * sy,
-      });
+      const bw = width * sx;
+      const bh = height * sy;
+      const body: Rect = {
+        x: width / 2 + x.value * sx - bw / 2,
+        y: height / 2 + y.value * sy - bh / 2,
+        width: bw,
+        height: bh,
+      };
       const short = Math.min(width, height);
       return {
         body,
         scale,
-        radiusScale: short > 0 ? Math.min(body.width, body.height) / short : 1,
+        radiusScale: short > 0 ? Math.min(bw, bh) / short : 1,
         light: light.value,
-        moving: channels.some((s) => s.active),
+        moving: growth.active || x.active || y.active || strain.active || light.active,
       };
     },
   };

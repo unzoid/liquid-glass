@@ -13,12 +13,13 @@ export function createDeform() {
   const width = createSpring(1);
   const height = createSpring(1);
   const drift = createSpring();
-  const channels = [width, height, drift];
   let position: number | null = null;
   let velocity = 0;
   let acceleration = 0;
   let sampled = false;
   let elapsed = 0;
+  let lastT = -1;
+  let spring = { response: 0.444, dampingRatio: 0.56 };
 
   function reset() {
     position = null;
@@ -48,7 +49,9 @@ export function createDeform() {
       sampled = true;
       elapsed = 0;
     }
-    for (const channel of channels) stepSpring(channel, dt);
+    stepSpring(width, dt);
+    stepSpring(height, dt);
+    stepSpring(drift, dt);
     const t = clamp((Math.min(w, h) - 37) / 33, 0, 1);
     const movement = 10 + 90 * t;
     const low = 0.9 - 0.15 * t;
@@ -59,14 +62,13 @@ export function createDeform() {
     const sx = softLimit(1 + a * (maxX - 1), Math.max(low, 1 - movement / w), maxX);
     const sy = softLimit(1 + a * (minY - 1), minY, Math.min(high, 1 + movement / h));
     const dx = (((1 - sx) * w) / 2) * (velocity < -0.001 ? -1 : 1);
-    const spring = { response: 0.444 + 0.056 * t, dampingRatio: 0.56 + 0.34 * t };
-    for (const [channel, target] of [
-      [width, sx],
-      [height, sy],
-      [drift, dx],
-    ] as const) {
-      if (channel.target !== target || channel.active) springTo(channel, target, spring);
+    if (t !== lastT) {
+      lastT = t;
+      spring = { response: 0.444 + 0.056 * t, dampingRatio: 0.56 + 0.34 * t };
     }
+    if (width.target !== sx || width.active) springTo(width, sx, spring);
+    if (height.target !== sy || height.active) springTo(height, sy, spring);
+    if (drift.target !== dx || drift.active) springTo(drift, dx, spring);
   }
 
   return {
@@ -82,7 +84,7 @@ export function createDeform() {
       return drift.value * width.value;
     },
     get moving() {
-      return channels.some((s) => s.active);
+      return width.active || height.active || drift.active;
     },
   };
 }

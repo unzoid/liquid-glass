@@ -69,23 +69,28 @@ const area = (b: Box) => (isEmpty(b) ? 0 : (b[2] - b[0]) * (b[3] - b[1]));
 
 /** `region` with `box` added, joined with the boxes it overlaps or nearly touches. */
 export function withBox(region: Region, box: Box): Box[] {
-  if (isEmpty(box)) return [...region];
+  if (isEmpty(box)) return region.slice();
   let joined = box;
-  let apart = [...region];
+  const apart = region.slice();
   for (let again = true; again;) {
     again = false;
-    const rest: Box[] = [];
-    for (const other of apart) {
+    let write = 0;
+    for (let i = 0; i < apart.length; i += 1) {
+      const other = apart[i]!;
       const both = union(joined, other);
       // Joining wastes little when the bounding box is hardly larger than the two.
       if (area(both) <= 1.25 * (area(joined) + area(other))) {
         joined = both;
         again = true;
-      } else rest.push(other);
+      } else {
+        apart[write] = other;
+        write += 1;
+      }
     }
-    apart = rest;
+    apart.length = write;
   }
-  return [...apart, joined];
+  apart.push(joined);
+  return apart;
 }
 
 /** The box of `region` that holds all of `box`, or the one sharing most with it. */
@@ -105,7 +110,11 @@ export function holding(region: Region, box: Box): Box {
 
 /** Whether one box of `region` holds all of `box`. */
 export function covers(region: Region, box: Box): boolean {
-  return isEmpty(box) || region.some((candidate) => contains(candidate, box));
+  if (isEmpty(box)) return true;
+  for (let i = 0; i < region.length; i += 1) {
+    if (contains(region[i]!, box)) return true;
+  }
+  return false;
 }
 
 /** Most boxes a painted region keeps; past it only the newest paint is kept. */
@@ -118,9 +127,23 @@ const MAX_PAINTED = 32;
  * is kept, so lookups stay short.
  */
 export function withPainted(region: Region, painted: readonly Box[]): Box[] {
-  let kept = region.filter((old) => !painted.some((box) => contains(box, old)));
+  let kept: Box[] = [];
+  for (let i = 0; i < region.length; i += 1) {
+    const old = region[i]!;
+    let covered = false;
+    for (let j = 0; j < painted.length; j += 1) {
+      if (contains(painted[j]!, old)) {
+        covered = true;
+        break;
+      }
+    }
+    if (!covered) kept.push(old);
+  }
   if (kept.length + painted.length > MAX_PAINTED) kept = [];
-  for (const box of painted) if (!isEmpty(box)) kept = joinExact(kept, box);
+  for (let i = 0; i < painted.length; i += 1) {
+    const box = painted[i]!;
+    if (!isEmpty(box)) kept = joinExact(kept, box);
+  }
   return kept;
 }
 
@@ -130,18 +153,22 @@ export function withPainted(region: Region, painted: readonly Box[]): Box[] {
  */
 export function joinExact(region: readonly Box[], box: Box): Box[] {
   let joined = box;
-  let apart = [...region];
+  const apart = region.slice();
   for (let again = true; again;) {
     again = false;
-    const rest: Box[] = [];
-    for (const other of apart) {
+    let write = 0;
+    for (let i = 0; i < apart.length; i += 1) {
+      const other = apart[i]!;
       const both = exactUnion(joined, other);
       if (both) {
         joined = both;
         again = true;
-      } else rest.push(other);
+      } else {
+        apart[write] = other;
+        write += 1;
+      }
     }
-    apart = rest;
+    apart.length = write;
   }
   apart.push(joined);
   return apart;

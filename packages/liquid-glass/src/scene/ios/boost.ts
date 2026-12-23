@@ -27,6 +27,9 @@ export interface Boost {
   remove(): void;
 }
 
+const SCROLL_FORWARD: ScrollToOptions = { top: boostTravelPx, behavior: "smooth" };
+const SCROLL_BACK: ScrollToOptions = { top: 0, behavior: "smooth" };
+
 export function createBoost(parent: HTMLElement = document.body): Boost {
   const host = document.createElement("div");
   host.className = boostClass;
@@ -50,7 +53,7 @@ export function createBoost(parent: HTMLElement = document.body): Boost {
     pace(now) {
       if (now - lastAt < boostPeriodMs) return;
       lastAt = now;
-      pacer.scrollTo({ top: forward ? boostTravelPx : 0, behavior: "smooth" });
+      pacer.scrollTo(forward ? SCROLL_FORWARD : SCROLL_BACK);
       forward = !forward;
     },
     start() {
@@ -59,11 +62,13 @@ export function createBoost(parent: HTMLElement = document.body): Boost {
       host.append(mark);
     },
     rest() {
+      if (!started) return;
       started = false;
       lastAt = -Infinity;
       mark.remove();
     },
     remove() {
+      started = false;
       mark.remove();
       host.remove();
     },

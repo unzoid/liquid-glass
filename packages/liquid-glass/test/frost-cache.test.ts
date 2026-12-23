@@ -1,5 +1,12 @@
 import { expect, test } from "vite-plus/test";
-import { FrostCache, frostCell, frostReach, gaussianWeights, uncovered } from "../src/render/frost";
+import {
+  FrostCache,
+  frostCell,
+  frostReach,
+  gaussianLinearKernel,
+  gaussianWeights,
+  uncovered,
+} from "../src/render/frost";
 import { joinExact, withPainted, type Box } from "../src/render/rect";
 import { recordingGl } from "./gl-stub";
 
@@ -86,14 +93,20 @@ test("frosts of one size share their scratch targets; only the blurred texture i
   expect(recording.named("deleteTexture")).toHaveLength(7);
 });
 
-test("the blur's weights are worked out once per frost, as the shader did per pixel", () => {
+test("the blur's weights are worked out once per frost as pre-normalized linear tap pairs", () => {
   const { recording, cache, source } = setup();
   cache.ensure("page", source("a"), 8, 1.4, [[100, 100, 200, 150]], VIEW);
   const upload = recording
-    .named("uniform1fv")
-    .find((call) => recording.uniformName(call.args[0]) === "uWeights");
+    .named("uniform2fv")
+    .find((call) => recording.uniformName(call.args[0]) === "uKernel");
+  const center = recording
+    .named("uniform1f")
+    .find((call) => recording.uniformName(call.args[0]) === "uCenterWeight");
+  const linear = gaussianLinearKernel(8 / 3.2, 7);
+  expect(upload?.args[1]).toEqual(linear.kernel);
+  expect(upload?.args[3]).toBe(linear.pairs * 2);
+  expect(center?.args[1]).toBe(linear.center);
   const weights = gaussianWeights(8 / 3.2);
-  expect(upload?.args[1]).toEqual(weights);
   for (let tap = 1; tap <= 16; tap += 1)
     expect(weights[tap - 1]).toBeCloseTo(Math.exp((-0.5 * tap * tap) / 6.25), 6);
 });

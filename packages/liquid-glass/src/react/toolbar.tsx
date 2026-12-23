@@ -7,11 +7,12 @@ import { GlassHighlight } from "./highlight";
 import {
   SurfaceContext,
   chain,
-  rectIn,
+  rectInBasis,
   useGlassSurface,
   useIsomorphicLayoutEffect,
   useMergedRef,
   useSurfaceMotion,
+  type ContainerBasis,
 } from "./hooks";
 
 export interface GlassToolbarProps extends ComponentPropsWithRef<"div"> {
@@ -50,22 +51,40 @@ function clusterRects(bar: HTMLElement, parts: readonly HTMLElement[], vertical:
   const style = getComputedStyle(bar);
   const start = Number.parseFloat(vertical ? style.paddingTop : style.paddingLeft) || 0;
   const end = Number.parseFloat(vertical ? style.paddingBottom : style.paddingRight) || 0;
+  const barBox = bar.getBoundingClientRect();
+  const barW = bar.offsetWidth;
+  const barH = bar.offsetHeight;
+  const basis: ContainerBasis = {
+    left: barBox.left,
+    top: barBox.top,
+    sx: barW / (barBox.width || 1),
+    sy: barH / (barBox.height || 1),
+  };
   const rects: Rect[] = [];
-  let run: Rect[] = [];
+  let min = Infinity;
+  let max = -Infinity;
   const flush = () => {
-    if (run.length === 0) return;
-    const from = Math.min(...run.map((r) => (vertical ? r.y : r.x))) - start;
-    const to = Math.max(...run.map((r) => (vertical ? r.y + r.height : r.x + r.width))) + end;
+    if (min === Infinity) return;
+    const from = min - start;
+    const to = max + end;
     rects.push(
       vertical
-        ? { x: 0, y: from, width: bar.offsetWidth, height: to - from }
-        : { x: from, y: 0, width: to - from, height: bar.offsetHeight },
+        ? { x: 0, y: from, width: barW, height: to - from }
+        : { x: from, y: 0, width: to - from, height: barH },
     );
-    run = [];
+    min = Infinity;
+    max = -Infinity;
   };
-  for (const part of parts) {
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i]!;
     if (part.hasAttribute("data-lg-toolbar-spacer")) flush();
-    else run.push(rectIn(part, bar));
+    else {
+      const r = rectInBasis(part, basis);
+      const a = vertical ? r.y : r.x;
+      const b = vertical ? r.y + r.height : r.x + r.width;
+      if (a < min) min = a;
+      if (b > max) max = b;
+    }
   }
   flush();
   return rects;
@@ -130,10 +149,11 @@ export function GlassToolbar({
   // The bar's own parts when a spacer splits it, else null (one piece): found again only when
   // its tools change, not every frame.
   const split = useRef<HTMLElement[] | null>(null);
+  const [hasSpacer, setHasSpacer] = useState(false);
   // Spacers split the bar into separate pieces of glass, re-measured whenever the layout may
-  // have moved them.
+  // have moved them. Toolbars without spacers skip motion registration and getAnimations polling.
   const wake = useSurfaceMotion(
-    surface,
+    hasSpacer ? surface : null,
     "clusters",
     (_now, _dt, s) => {
       const parts = split.current;
@@ -153,21 +173,27 @@ export function GlassToolbar({
     },
     "layout",
   );
+  const findRef = useRef<(() => void) | null>(null);
   useIsomorphicLayoutEffect(() => {
     if (!element) return;
     // A tool that changes size (a label that changes) moves the runs after it.
     const resized = typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => wake()) : null;
     const find = () => {
       const all = partsOf(element);
-      split.current = all.some((part) => part.hasAttribute("data-lg-toolbar-spacer")) ? all : null;
+      const nextSplit = all.some((part) => part.hasAttribute("data-lg-toolbar-spacer"))
+        ? all
+        : null;
+      split.current = nextSplit;
+      setHasSpacer(nextSplit !== null);
       if (!resized) return;
       resized.disconnect();
-      for (const part of split.current ?? []) resized.observe(part);
+      for (const part of nextSplit ?? []) resized.observe(part);
     };
+    findRef.current = find;
     find();
     const changed = new MutationObserver(() => {
       find();
-      wake();
+      if (split.current) wake();
     });
     changed.observe(element, {
       childList: true,
@@ -181,13 +207,18 @@ export function GlassToolbar({
         "data-lg-menu-popup",
       ],
     });
-    wake();
+    if (split.current) wake();
     return () => {
       changed.disconnect();
       resized?.disconnect();
+      findRef.current = null;
       split.current = null;
     };
   }, [element, wake]);
+  useIsomorphicLayoutEffect(() => {
+    findRef.current?.();
+    if (split.current) wake();
+  }, [children, wake]);
   const [hovered, setHovered] = useState<HTMLElement | null>(null);
   const [focused, setFocused] = useState<HTMLElement | null>(null);
 

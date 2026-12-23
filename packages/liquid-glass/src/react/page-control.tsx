@@ -219,20 +219,37 @@ export function GlassPageControl({
       }}
       onKeyDown={chain((e: React.KeyboardEvent<HTMLDivElement>) => {
         if (disabled || e.defaultPrevented) return;
-        const dir = getComputedStyle(e.currentTarget).direction === "rtl" ? -1 : 1;
-        const keys: Record<string, number> = {
-          ArrowLeft: page - dir,
-          ArrowRight: page + dir,
-          ArrowUp: page + 1,
-          ArrowDown: page - 1,
-          Home: 0,
-          End: total - 1,
-          PageUp: page + visible,
-          PageDown: page - visible,
-        };
-        if (!Object.hasOwn(keys, e.key)) return;
+        let next: number;
+        switch (e.key) {
+          case "ArrowLeft":
+            next = page - (getComputedStyle(e.currentTarget).direction === "rtl" ? -1 : 1);
+            break;
+          case "ArrowRight":
+            next = page + (getComputedStyle(e.currentTarget).direction === "rtl" ? -1 : 1);
+            break;
+          case "ArrowUp":
+            next = page + 1;
+            break;
+          case "ArrowDown":
+            next = page - 1;
+            break;
+          case "Home":
+            next = 0;
+            break;
+          case "End":
+            next = total - 1;
+            break;
+          case "PageUp":
+            next = page + visible;
+            break;
+          case "PageDown":
+            next = page - visible;
+            break;
+          default:
+            return;
+        }
         e.preventDefault();
-        setPage(clamp(keys[e.key]!));
+        setPage(clamp(next));
       }, onKeyDown)}
     >
       <span data-lg-dots="" aria-hidden="true">

@@ -137,6 +137,15 @@ export function animatePanelMorph({
     }
   };
   let faceGone = false;
+  let lastClip: string | null = null;
+  let lastOrigin: string | null = null;
+  let lastTransform: string | null = null;
+  let lastFade: string | null = null;
+  let lastHostOpacity: string | null = null;
+  let lastHostTransform: string | null = null;
+  let lastRing: string | null = null;
+  let lastIconTransform: string | null = null;
+  let lastIconOpacity: string | null = null;
   // The pacer can advance the springs without submitting a frame when the worker
   // is busy. Keep the reveal, labels and trigger face on the same glass frame.
   const pending: { frame: number; view: MorphView }[] = [];
@@ -174,23 +183,39 @@ export function animatePanelMorph({
     }
     const p = view.panel;
     const { width: w, height: h } = at.panel;
-    mask.style.clipPath =
+    const nextClip =
       view.grown >= 0.998 && opening
         ? ""
         : `inset(${p.y}px ${w - p.x - p.width}px ${h - p.y - p.height}px ${p.x}px round ${view.corner}px)`;
+    if (nextClip !== lastClip) {
+      lastClip = nextClip;
+      mask.style.clipPath = nextClip;
+    }
     if (!popover) {
       const still =
         Math.abs(view.contentScale - 1) < 0.0005 &&
         Math.abs(view.shift.x) < 0.05 &&
         Math.abs(view.shift.y) < 0.05;
-      inner.style.transformOrigin = still ? "" : view.anchorRest;
-      inner.style.transform = still
+      const nextOrigin = still ? "" : view.anchorRest;
+      const nextTransform = still
         ? ""
         : `translate3d(${view.shift.x}px,${view.shift.y}px,0) scale(${view.contentScale})`;
+      if (nextOrigin !== lastOrigin) {
+        lastOrigin = nextOrigin;
+        inner.style.transformOrigin = nextOrigin;
+      }
+      if (nextTransform !== lastTransform) {
+        lastTransform = nextTransform;
+        inner.style.transform = nextTransform;
+      }
       setFilter(inner, opening ? contentBlur(view.blur, view.contentAlpha) : "");
     }
     const fade = popover ? mask : inner;
-    fade.style.opacity = view.contentAlpha >= 0.999 ? "" : String(view.contentAlpha);
+    const nextFade = view.contentAlpha >= 0.999 ? "" : String(view.contentAlpha);
+    if (nextFade !== lastFade) {
+      lastFade = nextFade;
+      fade.style.opacity = nextFade;
+    }
     if (popover && opening && view.grown >= 0.998 && view.contentAlpha >= 0.999) release();
     if (!replace) return;
     const iconTransform =
@@ -208,22 +233,40 @@ export function animatePanelMorph({
       )
         return;
       faceGone = view.buttonScale <= 0.01;
-      host.style.opacity = view.buttonScale > 0.01 ? iconOpacity : "0";
-      host.style.transform =
+      const nextHostOpacity = view.buttonScale > 0.01 ? iconOpacity : "0";
+      const nextHostTransform =
         view.buttonScale === 1 && view.buttonScaleY === 1 && !view.tx && !view.ty
           ? ""
           : iconTransform || "scale(0)";
+      if (nextHostOpacity !== lastHostOpacity) {
+        lastHostOpacity = nextHostOpacity;
+        host.style.opacity = nextHostOpacity;
+      }
+      if (nextHostTransform !== lastHostTransform) {
+        lastHostTransform = nextHostTransform;
+        host.style.transform = nextHostTransform;
+      }
       // Dissolve the invalid ring before the droplet neck forms, and restore it once absorbed.
       if (host.hasAttribute("data-invalid")) {
         const ring = Math.max(0, Math.min(1, 1 - view.grown / 0.14));
-        host.style.setProperty("--_lg-ring", ring < 0.01 ? "0" : String(ring));
+        const nextRing = ring < 0.01 ? "0" : String(ring);
+        if (nextRing !== lastRing) {
+          lastRing = nextRing;
+          host.style.setProperty("--_lg-ring", nextRing);
+        }
       }
       // While the face is proxied inside the ignored host, the trigger's own face is hidden:
       // writing CSS vars onto the trigger would wake the scene's MutationObserver every frame.
       if (trigger.hasAttribute("data-lg-face-proxied")) return;
     }
-    if (iconTransform) trigger.style.setProperty("--lg-menu-icon-transform", iconTransform);
-    trigger.style.setProperty("--lg-menu-icon", iconOpacity);
+    if (iconTransform && iconTransform !== lastIconTransform) {
+      lastIconTransform = iconTransform;
+      trigger.style.setProperty("--lg-menu-icon-transform", iconTransform);
+    }
+    if (iconOpacity !== lastIconOpacity) {
+      lastIconOpacity = iconOpacity;
+      trigger.style.setProperty("--lg-menu-icon", iconOpacity);
+    }
   };
   const finish = () => {
     release();

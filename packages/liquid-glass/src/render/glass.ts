@@ -1,3 +1,4 @@
+import { backdropMargin, REFLECTION_REACH } from "../core/backdrop";
 import type { Material, PreparedMotion, Shape, SurfaceFrame } from "../protocol";
 import type { Frost } from "./frost";
 import {
@@ -8,6 +9,7 @@ import {
   deleteTarget,
   finishProgram,
   type GL,
+  invalidateColor,
   linkDone,
   type PendingProgram,
   type Target,
@@ -163,19 +165,7 @@ export function readBounds(set: ShapeSet): Box {
   let box: Box = EMPTY;
   for (const shape of set.shapes) {
     const r = shape.rect;
-    const magnify = Math.max(shape.magnify, 0.05);
-    const overshoot = magnify < 1 ? (1 / magnify - 1) * Math.max(r.width, r.height) * 0.5 : 0;
-    // Conservative bounds for outward bend and dispersion on either shoulder.
-    const size = Math.min(r.width, r.height);
-    const expansion = shape.expansion ?? shape.lift;
-    let bend = 0;
-    if (shape.role === "body") bend = Math.max(16, 0.25 * size);
-    if (shape.role === "thumb") bend = Math.abs(50 - 41 * expansion) * shape.lift;
-    if (shape.role === "lens")
-      bend = shape.selectionLens
-        ? (9 * Math.abs(expansion) + size / 19) * shape.lift
-        : (0.055 + 0.046) * size * shape.lift;
-    const margin = 4 + overshoot + bend;
+    const margin = backdropMargin(shape);
     box = union(
       box,
       fromRect(r.x - margin, r.y - margin, r.width + 2 * margin, r.height + 2 * margin),
@@ -238,7 +228,10 @@ const VARIANT_META: readonly {
 
 const VARIANT_SOURCES: readonly string[] = VARIANT_META.map(({ macro, source = glassFragment }) =>
   source
-    .replace(/^(#version 300 es\r?\n)/, `$1#define ${macro}\n`)
+    .replace(
+      /^(#version 300 es\r?\n)/,
+      `$1#define ${macro}\n#define REFLECTION_REACH ${REFLECTION_REACH.toFixed(1)}\n`,
+    )
     .replace('#include "corners.glsl"', cornerSource)
     .replace('#include "lighting.glsl"', lightingSource),
 );
@@ -325,6 +318,11 @@ interface HeldUniforms {
   lensEnd: number;
   pillEnd: number;
   lensKind: number;
+  lensExpansion: number;
+  selR: number;
+  selG: number;
+  selB: number;
+  selA: number;
   material: Material | null;
   materialLo: number | undefined;
   materialHi: number | undefined;
@@ -345,6 +343,11 @@ function unknownUniforms(): HeldUniforms {
     lensEnd: Number.NaN,
     pillEnd: Number.NaN,
     lensKind: Number.NaN,
+    lensExpansion: Number.NaN,
+    selR: Number.NaN,
+    selG: Number.NaN,
+    selB: Number.NaN,
+    selA: Number.NaN,
     material: null,
     materialLo: undefined,
     materialHi: undefined,
@@ -365,6 +368,11 @@ function forgetUniforms(held: HeldUniforms): void {
   held.lensEnd = Number.NaN;
   held.pillEnd = Number.NaN;
   held.lensKind = Number.NaN;
+  held.lensExpansion = Number.NaN;
+  held.selR = Number.NaN;
+  held.selG = Number.NaN;
+  held.selB = Number.NaN;
+  held.selA = Number.NaN;
   held.material = null;
   held.materialLo = undefined;
   held.materialHi = undefined;
@@ -428,12 +436,14 @@ interface Bound {
 }
 
 export class GlassPass {
-  private readonly programs: (GlassProgram | null)[] = new Array<GlassProgram | null>(
-    VARIANT_COUNT,
-  ).fill(null);
-  private readonly pending: (PendingProgram | null)[] = new Array<PendingProgram | null>(
-    VARIANT_COUNT,
-  ).fill(null);
+  private readonly programs: (GlassProgram | null)[] = Array.from(
+    { length: VARIANT_COUNT },
+    () => null,
+  );
+  private readonly pending: (PendingProgram | null)[] = Array.from(
+    { length: VARIANT_COUNT },
+    () => null,
+  );
   /**
    * Why a variant linked ahead of use failed. Kept until a frame draws with it, which reports it
    * then, as one that linked on first use would: one the scene never draws breaks nothing.
@@ -446,6 +456,8 @@ export class GlassPass {
   private readonly tint = new Float32Array(MAX_SHAPES * 4);
   private readonly light = new Float32Array(MAX_SHAPES);
   private readonly smoothing = new Float32Array(MAX_SHAPES);
+  private readonly tabScissor: [number, number, number, number] = [0, 0, 0, 0];
+  private readonly tabFragToLocal: [number, number, number, number] = [0, 0, 0, 0];
   private readonly empty: WebGLTexture;
   private bar: Target | null = null;
   private batching = false;
@@ -489,9 +501,9 @@ export class GlassPass {
     const u = uniforms(gl, program, UNIFORMS);
     // The samplers' units never change.
     gl.useProgram(program);
-    gl.uniform1i(u.uBackdrop, UNIT_BACKDROP);
-    gl.uniform1i(u.uFrost, UNIT_FROST);
-    gl.uniform1i(u.uLabels, UNIT_LABELS);
+    if (u.uBackdrop) gl.uniform1i(u.uBackdrop, UNIT_BACKDROP);
+    if (u.uFrost) gl.uniform1i(u.uFrost, UNIT_FROST);
+    if (u.uLabels) gl.uniform1i(u.uLabels, UNIT_LABELS);
     if (u.uBar) gl.uniform1i(u.uBar, UNIT_BAR);
     return { program, u, held: unknownUniforms() };
   }
@@ -677,13 +689,27 @@ export class GlassPass {
       this.bar = createTarget(gl, w, h);
       this.bound.framebuffer = undefined;
     }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.bar.framebuffer);
+    this.bound.framebuffer = this.bar.framebuffer;
+    this.bound.targetWidth = -1;
+    invalidateColor(gl);
+    const tabScissor = this.tabScissor;
+    tabScissor[0] = 0;
+    tabScissor[1] = 0;
+    tabScissor[2] = width;
+    tabScissor[3] = height;
+    const tabFragToLocal = this.tabFragToLocal;
+    tabFragToLocal[0] = sx;
+    tabFragToLocal[1] = sy;
+    tabFragToLocal[2] = ox + x * sx;
+    tabFragToLocal[3] = oy + y * sy;
     this.drawGlass({
       ...d,
       framebuffer: this.bar.framebuffer,
       targetWidth: this.bar.width,
       targetHeight: this.bar.height,
-      scissor: [0, 0, width, height],
-      fragToLocal: [sx, sy, ox + x * sx, oy + y * sy],
+      scissor: tabScissor,
+      fragToLocal: tabFragToLocal,
       blend: false,
       opacity: 1,
     });
@@ -806,57 +832,78 @@ export class GlassPass {
     this.bind(d, glass);
     const { u, held } = glass;
     const bound = this.bound;
-    const frost = d.frost?.texture ?? this.empty;
-    if (bound.frost !== frost) {
-      gl.activeTexture(gl.TEXTURE0 + UNIT_FROST);
-      gl.bindTexture(gl.TEXTURE_2D, frost);
-      bound.frost = frost;
+    if (u.uFrost) {
+      const frost = d.frost?.texture ?? this.empty;
+      if (bound.frost !== frost) {
+        gl.activeTexture(gl.TEXTURE0 + UNIT_FROST);
+        gl.bindTexture(gl.TEXTURE_2D, frost);
+        bound.frost = frost;
+      }
     }
-    const frosted = d.frost ? 1 : 0;
-    if (held.frosted !== frosted) {
-      gl.uniform1i(u.uFrosted, frosted);
-      held.frosted = frosted;
+    if (u.uFrosted) {
+      const frosted = d.frost ? 1 : 0;
+      if (held.frosted !== frosted) {
+        gl.uniform1i(u.uFrosted, frosted);
+        held.frosted = frosted;
+      }
     }
-    if (d.frost) {
+    if (d.frost && u.uInvFrostGamma) {
       const gamma = d.frost.gamma;
       if (held.frostGamma !== gamma) {
         gl.uniform1f(u.uInvFrostGamma, 1 / gamma);
         held.frostGamma = gamma;
       }
     }
-    const labels = d.labels?.texture ?? this.empty;
-    if (bound.labels !== labels) {
-      gl.activeTexture(gl.TEXTURE0 + UNIT_LABELS);
-      gl.bindTexture(gl.TEXTURE_2D, labels);
-      bound.labels = labels;
+    if (u.uLabels) {
+      const labels = d.labels?.texture ?? this.empty;
+      if (bound.labels !== labels) {
+        gl.activeTexture(gl.TEXTURE0 + UNIT_LABELS);
+        gl.bindTexture(gl.TEXTURE_2D, labels);
+        bound.labels = labels;
+      }
     }
     const bar = set.shapes[0];
     const accent = d.labels && bar?.selectionColor;
     const labeled = accent ? 2 : d.labels ? 1 : bar?.selectionColor ? -1 : 0;
-    if (accent) gl.uniform4f(u.uSelectionColor, accent[0], accent[1], accent[2], accent[3]);
-    if (held.labeled !== labeled) {
+    if (accent && u.uSelectionColor) {
+      if (
+        held.selR !== accent[0] ||
+        held.selG !== accent[1] ||
+        held.selB !== accent[2] ||
+        held.selA !== accent[3]
+      ) {
+        gl.uniform4f(u.uSelectionColor, accent[0], accent[1], accent[2], accent[3]);
+        held.selR = accent[0];
+        held.selG = accent[1];
+        held.selB = accent[2];
+        held.selA = accent[3];
+      }
+    }
+    if (u.uLabeled && held.labeled !== labeled) {
       gl.uniform1i(u.uLabeled, labeled);
       held.labeled = labeled;
     }
-    const map = d.labels?.map;
-    // The texture is captured once at rest. Carry its labels with the moving bar
-    // without modifying the DOM or having to repaint the texture on every frame.
-    const rect = (accent || bar?.stretchLabels) && bar?.rect;
-    const map0 = map ? map[0] * (rect ? surface.size.width / rect.width : 1) : 0;
-    const map1 = map ? map[1] * (rect ? surface.size.height / rect.height : 1) : 0;
-    const map2 = map ? map[2] - (rect ? rect.x * map0 : 0) : 0;
-    const map3 = map ? map[3] - (rect ? rect.y * map1 : 0) : 0;
-    if (
-      held.labelMap0 !== map0 ||
-      held.labelMap1 !== map1 ||
-      held.labelMap2 !== map2 ||
-      held.labelMap3 !== map3
-    ) {
-      gl.uniform4f(u.uLabelMap, map0, map1, map2, map3);
-      held.labelMap0 = map0;
-      held.labelMap1 = map1;
-      held.labelMap2 = map2;
-      held.labelMap3 = map3;
+    if (u.uLabelMap) {
+      const map = d.labels?.map;
+      // The texture is captured once at rest. Carry its labels with the moving bar
+      // without modifying the DOM or having to repaint the texture on every frame.
+      const rect = (accent || bar?.stretchLabels) && bar?.rect;
+      const map0 = map ? map[0] * (rect ? surface.size.width / rect.width : 1) : 0;
+      const map1 = map ? map[1] * (rect ? surface.size.height / rect.height : 1) : 0;
+      const map2 = map ? map[2] - (rect ? rect.x * map0 : 0) : 0;
+      const map3 = map ? map[3] - (rect ? rect.y * map1 : 0) : 0;
+      if (
+        held.labelMap0 !== map0 ||
+        held.labelMap1 !== map1 ||
+        held.labelMap2 !== map2 ||
+        held.labelMap3 !== map3
+      ) {
+        gl.uniform4f(u.uLabelMap, map0, map1, map2, map3);
+        held.labelMap0 = map0;
+        held.labelMap1 = map1;
+        held.labelMap2 = map2;
+        held.labelMap3 = map3;
+      }
     }
 
     // The shader reads shapes [0, count) only, so only those are written and uploaded.
@@ -902,11 +949,11 @@ export class GlassPass {
       this.light[i] = Math.min(1, Math.max(0, shape.light));
       this.smoothing[i] = Math.min(1, Math.max(0, shape.smoothing ?? 1));
     }
-    if (held.bodyEnd !== set.bodyEnd) {
+    if (u.uBodyEnd && held.bodyEnd !== set.bodyEnd) {
       gl.uniform1i(u.uBodyEnd, set.bodyEnd);
       held.bodyEnd = set.bodyEnd;
     }
-    if (held.lensEnd !== set.lensEnd) {
+    if (u.uLensEnd && held.lensEnd !== set.lensEnd) {
       gl.uniform1i(u.uLensEnd, set.lensEnd);
       held.lensEnd = set.lensEnd;
     }
@@ -914,29 +961,34 @@ export class GlassPass {
       const lens = set.lensEnd === set.bodyEnd + 1 ? set.shapes[set.bodyEnd] : null;
       const lensKind =
         lens?.role === "slider" ? 1 : lens?.role === "thumb" ? 2 : lens?.selectionLens ? 3 : 0;
-      if (lensKind === 2 || lensKind === 3)
-        gl.uniform1f(u.uLensExpansion, lens?.expansion ?? lens?.lift ?? 0);
-      if (held.lensKind !== lensKind) {
+      if ((lensKind === 2 || lensKind === 3) && u.uLensExpansion) {
+        const exp = lens?.expansion ?? lens?.lift ?? 0;
+        if (held.lensExpansion !== exp) {
+          gl.uniform1f(u.uLensExpansion, exp);
+          held.lensExpansion = exp;
+        }
+      }
+      if (u.uLensKind && held.lensKind !== lensKind) {
         gl.uniform1i(u.uLensKind, lensKind);
         held.lensKind = lensKind;
       }
     }
-    if (held.pillEnd !== count) {
+    if (u.uPillEnd && held.pillEnd !== count) {
       gl.uniform1i(u.uPillEnd, count);
       held.pillEnd = count;
     }
     if (count > 0) {
-      gl.uniform4fv(u.uBox, box, 0, count * 4);
-      gl.uniform4fv(u.uRadii, radii, 0, count * 4);
-      gl.uniform4fv(u.uSplits, splits, 0, count * 4);
-      gl.uniform4fv(u.uShape, shapeData, 0, count * 4);
-      gl.uniform4fv(u.uShapeTint, tint, 0, count * 4);
-      gl.uniform1fv(u.uShapeLight, this.light, 0, count);
-      gl.uniform1fv(u.uSmoothing, this.smoothing, 0, count);
+      if (u.uBox) gl.uniform4fv(u.uBox, box, 0, count * 4);
+      if (u.uRadii) gl.uniform4fv(u.uRadii, radii, 0, count * 4);
+      if (u.uSplits) gl.uniform4fv(u.uSplits, splits, 0, count * 4);
+      if (u.uShape) gl.uniform4fv(u.uShape, shapeData, 0, count * 4);
+      if (u.uShapeTint) gl.uniform4fv(u.uShapeTint, tint, 0, count * 4);
+      if (u.uShapeLight) gl.uniform1fv(u.uShapeLight, this.light, 0, count);
+      if (u.uSmoothing) gl.uniform1fv(u.uSmoothing, this.smoothing, 0, count);
     }
 
     const opacity = Math.min(1, Math.max(0, d.opacity));
-    if (held.opacity !== opacity) {
+    if (u.uOpacity && held.opacity !== opacity) {
       gl.uniform1f(u.uOpacity, opacity);
       held.opacity = opacity;
     }
@@ -954,24 +1006,31 @@ export class GlassPass {
       held.materialHi = d.materialHi;
       this.setLighting(u, material);
       const shadow = material.shadow;
-      gl.uniform3f(
-        u.uParams,
-        Math.min(1, Math.max(0, material.dispersion)),
-        Math.min(1, Math.max(0, material.dim)),
-        shadow ? shadow.color[3] : 0,
-      );
-      gl.uniform2f(u.uSharp, material.sharp, material.rimSharp);
-      gl.uniform4f(u.uFace, material.lift, material.gain, material.curve, material.saturation);
-      const glassTint = material.tint;
-      if (glassTint) gl.uniform4f(u.uTint, glassTint[0], glassTint[1], glassTint[2], glassTint[3]);
-      else gl.uniform4f(u.uTint, 0, 0, 0, 0);
-      gl.uniform4f(
-        u.uShadow,
-        shadow?.x ?? 0,
-        shadow?.y ?? 0,
-        (shadow?.blur ?? 0) / 2,
-        shadow?.spread ?? 0,
-      );
+      if (u.uParams) {
+        gl.uniform3f(
+          u.uParams,
+          Math.min(1, Math.max(0, material.dispersion)),
+          Math.min(1, Math.max(0, material.dim)),
+          shadow ? shadow.color[3] : 0,
+        );
+      }
+      if (u.uSharp) gl.uniform2f(u.uSharp, material.sharp, material.rimSharp);
+      if (u.uFace)
+        gl.uniform4f(u.uFace, material.lift, material.gain, material.curve, material.saturation);
+      if (u.uTint) {
+        const glassTint = material.tint;
+        if (glassTint) gl.uniform4f(u.uTint, glassTint[0], glassTint[1], glassTint[2], glassTint[3]);
+        else gl.uniform4f(u.uTint, 0, 0, 0, 0);
+      }
+      if (u.uShadow) {
+        gl.uniform4f(
+          u.uShadow,
+          shadow?.x ?? 0,
+          shadow?.y ?? 0,
+          (shadow?.blur ?? 0) / 2,
+          shadow?.spread ?? 0,
+        );
+      }
     }
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }

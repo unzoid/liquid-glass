@@ -44,6 +44,36 @@ const at = (list: string[], index: number): string =>
 /** The canvas backgrounds are drawn into, reused (see `draw`). */
 let drawCanvas: OffscreenCanvas | null = null;
 let drawContext: OffscreenCanvasRenderingContext2D | null = null;
+let tileCanvas: OffscreenCanvas | null = null;
+let tileContext: OffscreenCanvasRenderingContext2D | null = null;
+
+const splitComma = (text: string): string[] => (text.includes(",") ? splitTop(text, ",") : [text]);
+
+const boxFor = (
+  name: string,
+  w: number,
+  h: number,
+  b0: number,
+  b1: number,
+  b2: number,
+  b3: number,
+  p0: number,
+  p1: number,
+  p2: number,
+  p3: number,
+): Box => {
+  if (name === "border-box") return { x: 0, y: 0, width: w, height: h };
+  const top = name === "content-box" ? b0 + p0 : b0;
+  const right = name === "content-box" ? b1 + p1 : b1;
+  const bottom = name === "content-box" ? b2 + p2 : b2;
+  const left = name === "content-box" ? b3 + p3 : b3;
+  return {
+    x: left,
+    y: top,
+    width: Math.max(0, w - right - left),
+    height: Math.max(0, h - top - bottom),
+  };
+};
 
 /**
  * Plan an element's background images. Returns null when nothing can be drawn yet (images still
@@ -60,16 +90,25 @@ export function backgroundOf(
   dpr: number,
   onLoad: (element: Element) => void,
 ): Background | null {
+  if (!(width > 0 && height > 0)) return null;
   const texts = splitTop(value, ",");
-  if (!texts.length || !(width > 0 && height > 0)) return null;
-  const sizes = splitTop(style.backgroundSize, ",");
-  const xs = splitTop(style.backgroundPositionX, ",");
-  const ys = splitTop(style.backgroundPositionY, ",");
-  const repeats = splitTop(style.backgroundRepeat, ",");
-  const origins = splitTop(style.backgroundOrigin, ",");
-  const clips = splitTop(style.backgroundClip, ",");
+  if (!texts.length) return null;
+  const rawSize = style.backgroundSize;
+  const rawPosX = style.backgroundPositionX;
+  const rawPosY = style.backgroundPositionY;
+  const rawRepeat = style.backgroundRepeat;
+  const rawOrigin = style.backgroundOrigin;
+  const rawClip = style.backgroundClip;
+  const sizes = splitComma(rawSize);
+  const xs = splitComma(rawPosX);
+  const ys = splitComma(rawPosY);
+  const repeats = splitComma(rawRepeat);
+  const origins = splitComma(rawOrigin);
+  const clips = splitComma(rawClip);
   const layers: Layer[] = [];
   let urls = "";
+  let needsContentBox = false;
+  let allPlainGradients = true;
   for (let index = 0; index < texts.length; index += 1) {
     const text = texts[index] ?? "none";
     const clip = at(clips, index) || "border-box";
@@ -83,9 +122,14 @@ export function backgroundOf(
       image = loadImage(url, element, onLoad);
       if (!image) continue;
       urls += `${image.naturalWidth}x${image.naturalHeight};`;
+      allPlainGradients = false;
     } else if (!GRADIENT.test(text)) {
       continue;
+    } else if (text.startsWith("repeating-")) {
+      allPlainGradients = false;
     }
+    const origin = at(origins, index) || "padding-box";
+    if (origin === "content-box" || clip === "content-box") needsContentBox = true;
     layers.push({
       text,
       url,
@@ -94,55 +138,31 @@ export function backgroundOf(
       x: at(xs, index) || "0%",
       y: at(ys, index) || "0%",
       repeat: at(repeats, index) || "repeat",
-      origin: at(origins, index) || "padding-box",
+      origin,
       clip,
     });
   }
   if (!layers.length) return null;
   // Layout px (before transforms); the bitmap is drawn at device resolution of the screen size.
-  const w = width / zoom;
-  const h = height / zoom;
-  const b = borders.map((v) => v / zoom) as unknown as [number, number, number, number];
-  const pad = [
-    px(style.paddingTop),
-    px(style.paddingRight),
-    px(style.paddingBottom),
-    px(style.paddingLeft),
-  ] as const;
+  const w = zoom === 1 ? width : width / zoom;
+  const h = zoom === 1 ? height : height / zoom;
+  const b0 = zoom === 1 ? borders[0] : borders[0] / zoom;
+  const b1 = zoom === 1 ? borders[1] : borders[1] / zoom;
+  const b2 = zoom === 1 ? borders[2] : borders[2] / zoom;
+  const b3 = zoom === 1 ? borders[3] : borders[3] / zoom;
+  const p0 = needsContentBox ? px(style.paddingTop) : 0;
+  const p1 = needsContentBox ? px(style.paddingRight) : 0;
+  const p2 = needsContentBox ? px(style.paddingBottom) : 0;
+  const p3 = needsContentBox ? px(style.paddingLeft) : 0;
   let scale = dpr * zoom;
-  if (layers.every((layer) => !layer.url && !layer.text.startsWith("repeating-"))) {
+  if (allPlainGradients) {
     const maxSide = Math.max(w, h);
     if (maxSide * scale > MAX_GRADIENT_SIDE) scale = MAX_GRADIENT_SIDE / maxSide;
   }
   if (w * h * scale * scale > MAX_PIXELS) scale = Math.sqrt(MAX_PIXELS / (w * h));
   scale = Math.min(scale, 4096 / w, 4096 / h);
-  const key = [
-    "bg",
-    value,
-    urls,
-    style.backgroundSize,
-    style.backgroundPositionX,
-    style.backgroundPositionY,
-    style.backgroundRepeat,
-    style.backgroundOrigin,
-    style.backgroundClip,
-    Math.round(w * 4),
-    Math.round(h * 4),
-    b.join(","),
-    pad.join(","),
-    scale.toFixed(3),
-  ].join("|");
-  const boxOf = (name: string) => {
-    if (name === "border-box") return { x: 0, y: 0, width: w, height: h };
-    const inset =
-      name === "content-box" ? [b[0] + pad[0], b[1] + pad[1], b[2] + pad[2], b[3] + pad[3]] : b;
-    return {
-      x: inset[3] ?? 0,
-      y: inset[0] ?? 0,
-      width: Math.max(0, w - (inset[1] ?? 0) - (inset[3] ?? 0)),
-      height: Math.max(0, h - (inset[0] ?? 0) - (inset[2] ?? 0)),
-    };
-  };
+  const padKey = needsContentBox ? `${p0},${p1},${p2},${p3}` : "";
+  const key = `bg|${value}|${urls}|${rawSize}|${rawPosX}|${rawPosY}|${rawRepeat}|${rawOrigin}|${rawClip}|${Math.round(w * 4)}|${Math.round(h * 4)}|${b0},${b1},${b2},${b3}|${padKey}|${scale.toFixed(3)}`;
   return {
     key,
     draw: () => {
@@ -163,7 +183,14 @@ export function backgroundOf(
       context.scale(scale, scale);
       for (let index = layers.length - 1; index >= 0; index -= 1) {
         const layer = layers[index];
-        if (layer) drawLayer(context, layer, boxOf(layer.origin), boxOf(layer.clip), scale);
+        if (layer)
+          drawLayer(
+            context,
+            layer,
+            boxFor(layer.origin, w, h, b0, b1, b2, b3, p0, p1, p2, p3),
+            boxFor(layer.clip, w, h, b0, b1, b2, b3, p0, p1, p2, p3),
+            scale,
+          );
       }
       return snapshot(canvas);
     },
@@ -259,8 +286,13 @@ function drawLayer(
   if (!source) {
     sourceWidth = Math.max(1, Math.round(tile.width * scale));
     sourceHeight = Math.max(1, Math.round(tile.height * scale));
-    const tileCanvas = new OffscreenCanvas(sourceWidth, sourceHeight);
-    const tileContext = tileCanvas.getContext("2d");
+    if (!tileCanvas) {
+      tileCanvas = new OffscreenCanvas(sourceWidth, sourceHeight);
+      tileContext = tileCanvas.getContext("2d");
+    } else {
+      tileCanvas.width = sourceWidth;
+      tileCanvas.height = sourceHeight;
+    }
     if (!tileContext) {
       context.restore();
       return;
@@ -280,6 +312,11 @@ function drawLayer(
     context.fillRect(clip.x, clip.y, clip.width, clip.height);
   }
   context.restore();
+  // Release repeating-gradient tile backing store so it never stays pinned on mobile GPUs.
+  if (!layer.image && tileCanvas) {
+    tileCanvas.width = 0;
+    tileCanvas.height = 0;
+  }
 }
 
 function repeatOf(value: string): [boolean, boolean] {
@@ -437,20 +474,34 @@ function fromOklab([L, A, B]: [number, number, number]): [number, number, number
   ];
 }
 
-function mix(a: Rgba, b: Rgba, t: number, oklab: boolean): Rgba {
-  const alpha = a[3] + (b[3] - a[3]) * t;
+function mixSrgb(a: Rgba, b: Rgba, t: number): Rgba {
+  const aa = a[3];
+  const ba = b[3];
+  const alpha = aa + (ba - aa) * t;
   if (alpha <= 0) return [0, 0, 0, 0];
-  if (oklab) {
-    const la = toOklab(a);
-    const lb = toOklab(b);
-    const c: [number, number, number] = [0, 1, 2].map(
-      (i) => ((la[i] ?? 0) * a[3] + ((lb[i] ?? 0) * b[3] - (la[i] ?? 0) * a[3]) * t) / alpha,
-    ) as [number, number, number];
-    const [r, g, bl] = fromOklab(c);
-    return [r, g, bl, alpha];
-  }
-  const channel = (i: 0 | 1 | 2) => (a[i] * a[3] + (b[i] * b[3] - a[i] * a[3]) * t) / alpha;
-  return [channel(0), channel(1), channel(2), alpha];
+  return [
+    (a[0] * aa + (b[0] * ba - a[0] * aa) * t) / alpha,
+    (a[1] * aa + (b[1] * ba - a[1] * aa) * t) / alpha,
+    (a[2] * aa + (b[2] * ba - a[2] * aa) * t) / alpha,
+    alpha,
+  ];
+}
+
+function mixOklab(
+  la: readonly [number, number, number],
+  aa: number,
+  lb: readonly [number, number, number],
+  ba: number,
+  t: number,
+): Rgba {
+  const alpha = aa + (ba - aa) * t;
+  if (alpha <= 0) return [0, 0, 0, 0];
+  const [r, g, bl] = fromOklab([
+    (la[0] * aa + (lb[0] * ba - la[0] * aa) * t) / alpha,
+    (la[1] * aa + (lb[1] * ba - la[1] * aa) * t) / alpha,
+    (la[2] * aa + (lb[2] * ba - la[2] * aa) * t) / alpha,
+  ]);
+  return [r, g, bl, alpha];
 }
 
 const SUBDIVISIONS = 8;
@@ -476,12 +527,21 @@ function addStops(
     if (!next || next.pos <= stop.pos || sameColor(stop.color, next.color)) continue;
     // Skip subdivision when both ends are clamped outside the visible range.
     if ((stop.pos < from && next.pos < from) || (stop.pos > to && next.pos > to)) continue;
-    for (let k = 1; k < SUBDIVISIONS; k += 1) {
-      const t = k / SUBDIVISIONS;
-      gradient.addColorStop(
-        offset(stop.pos + (next.pos - stop.pos) * t),
-        cssRgba(mix(stop.color, next.color, t, oklab)),
-      );
+    const dp = next.pos - stop.pos;
+    if (oklab) {
+      const la = toOklab(stop.color);
+      const lb = toOklab(next.color);
+      const aa = stop.color[3];
+      const ba = next.color[3];
+      for (let k = 1; k < SUBDIVISIONS; k += 1) {
+        const t = k / SUBDIVISIONS;
+        gradient.addColorStop(offset(stop.pos + dp * t), cssRgba(mixOklab(la, aa, lb, ba, t)));
+      }
+    } else {
+      for (let k = 1; k < SUBDIVISIONS; k += 1) {
+        const t = k / SUBDIVISIONS;
+        gradient.addColorStop(offset(stop.pos + dp * t), cssRgba(mixSrgb(stop.color, next.color, t)));
+      }
     }
   }
 }
@@ -578,16 +638,26 @@ export function paintGradient(
   }
 
   // Radial: ending shape and size.
-  const circle =
-    shape.includes("circle") ||
-    (!shape.includes("ellipse") && shape.filter((t) => NUMERIC.test(t)).length === 1);
-  const lengths = shape.filter((t) => NUMERIC.test(t));
-  const keyword =
-    shape.find((t) => t.startsWith("closest-") || t.startsWith("farthest-")) ?? "farthest-corner";
-  const sideX = [cx, width - cx].map(Math.abs);
-  const sideY = [cy, height - cy].map(Math.abs);
-  const near = { x: Math.min(...sideX), y: Math.min(...sideY) };
-  const far = { x: Math.max(...sideX), y: Math.max(...sideY) };
+  const lengths: string[] = [];
+  let hasCircle = false;
+  let hasEllipse = false;
+  let keyword = "farthest-corner";
+  for (let i = 0; i < shape.length; i += 1) {
+    const token = shape[i]!;
+    if (token === "circle") hasCircle = true;
+    else if (token === "ellipse") hasEllipse = true;
+    else if (token.startsWith("closest-") || token.startsWith("farthest-")) keyword = token;
+    else if (NUMERIC.test(token)) lengths.push(token);
+  }
+  const circle = hasCircle || (!hasEllipse && lengths.length === 1);
+  const ax0 = Math.abs(cx);
+  const ax1 = Math.abs(width - cx);
+  const ay0 = Math.abs(cy);
+  const ay1 = Math.abs(height - cy);
+  const nearX = Math.min(ax0, ax1);
+  const nearY = Math.min(ay0, ay1);
+  const farX = Math.max(ax0, ax1);
+  const farY = Math.max(ay0, ay1);
   let rx: number;
   let ry: number;
   if (lengths.length) {
@@ -595,16 +665,17 @@ export function paintGradient(
     ry = circle ? rx : (lengthOf(lengths[1] ?? lengths[0] ?? "0", height) ?? rx);
   } else {
     const side = keyword.endsWith("side");
-    const pick = keyword.startsWith("closest") ? near : far;
+    const pxPick = keyword.startsWith("closest") ? nearX : farX;
+    const pyPick = keyword.startsWith("closest") ? nearY : farY;
     if (circle) {
-      rx = ry = side ? Math.min(pick.x, pick.y) : Math.hypot(pick.x, pick.y);
-      if (side && keyword.startsWith("farthest")) rx = ry = Math.max(pick.x, pick.y);
+      rx = ry = side ? Math.min(pxPick, pyPick) : Math.hypot(pxPick, pyPick);
+      if (side && keyword.startsWith("farthest")) rx = ry = Math.max(pxPick, pyPick);
     } else if (side) {
-      rx = pick.x;
-      ry = pick.y;
+      rx = pxPick;
+      ry = pyPick;
     } else {
-      rx = pick.x * Math.SQRT2;
-      ry = pick.y * Math.SQRT2;
+      rx = pxPick * Math.SQRT2;
+      ry = pyPick * Math.SQRT2;
     }
   }
   rx = Math.max(rx, 1e-3);
@@ -613,10 +684,15 @@ export function paintGradient(
   if (!stops.length) return;
   for (const stop of stops) stop.pos = Math.max(0, stop.pos);
   if (repeating) {
+    const d0 = -cx / rx;
+    const d1 = (width - cx) / rx;
+    const e0 = -cy / ry;
+    const e1 = (height - cy) / ry;
     const cover = Math.max(
-      ...[0, width].flatMap((x) =>
-        [0, height].map((y) => Math.hypot((x - cx) / rx, (y - cy) / ry)),
-      ),
+      Math.hypot(d0, e0),
+      Math.hypot(d0, e1),
+      Math.hypot(d1, e0),
+      Math.hypot(d1, e1),
     );
     stops = repeatStops(stops, 0, cover);
   }

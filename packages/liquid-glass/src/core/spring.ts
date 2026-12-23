@@ -74,24 +74,27 @@ export function solveSpring(
   const omega = (2 * Math.PI) / params.response;
   const zeta = params.dampingRatio;
   if (zeta < 1) {
+    const zw = zeta * omega;
     const wd = omega * Math.sqrt(1 - zeta * zeta);
-    const decay = Math.exp(-zeta * omega * t);
-    const b = (v0 + zeta * omega * x0) / wd;
+    const decay = Math.exp(-zw * t);
+    const b = (v0 + zw * x0) / wd;
     const cos = Math.cos(wd * t);
     const sin = Math.sin(wd * t);
     return {
       offset: decay * (x0 * cos + b * sin),
-      velocity: decay * ((b * wd - zeta * omega * x0) * cos - (x0 * wd + zeta * omega * b) * sin),
+      velocity: decay * ((b * wd - zw * x0) * cos - (x0 * wd + zw * b) * sin),
     };
   }
   if (zeta === 1) {
     const b = v0 + omega * x0;
     const decay = Math.exp(-omega * t);
-    return { offset: (x0 + b * t) * decay, velocity: (b - omega * (x0 + b * t)) * decay };
+    const displacement = x0 + b * t;
+    return { offset: displacement * decay, velocity: (b - omega * displacement) * decay };
   }
+  const zw = zeta * omega;
   const root = omega * Math.sqrt(zeta * zeta - 1);
-  const r1 = -zeta * omega + root;
-  const r2 = -zeta * omega - root;
+  const r1 = -zw + root;
+  const r2 = -zw - root;
   const c2 = (v0 - r1 * x0) / (r2 - r1);
   const c1 = x0 - c2;
   const e1 = Math.exp(r1 * t);
@@ -101,13 +104,44 @@ export function solveSpring(
 
 /** Advance a spring by `dt` seconds. Returns whether it is still moving. */
 export function stepSpring(spring: Spring, dt: number): boolean {
-  if (!spring.active || !spring.params || !(dt > 0)) return spring.active;
+  const params = spring.params;
+  if (!spring.active || !params || !(dt > 0)) return spring.active;
   const x0 = spring.value - spring.target;
-  const { offset, velocity } = solveSpring(spring.params, x0, spring.velocity, dt);
+  const v0 = spring.velocity;
+  const omega = (2 * Math.PI) / params.response;
+  const zeta = params.dampingRatio;
+  let offset: number;
+  let velocity: number;
+  if (zeta < 1) {
+    const zw = zeta * omega;
+    const wd = omega * Math.sqrt(1 - zeta * zeta);
+    const decay = Math.exp(-zw * dt);
+    const b = (v0 + zw * x0) / wd;
+    const cos = Math.cos(wd * dt);
+    const sin = Math.sin(wd * dt);
+    offset = decay * (x0 * cos + b * sin);
+    velocity = decay * ((b * wd - zw * x0) * cos - (x0 * wd + zw * b) * sin);
+  } else if (zeta === 1) {
+    const b = v0 + omega * x0;
+    const decay = Math.exp(-omega * dt);
+    const displacement = x0 + b * dt;
+    offset = displacement * decay;
+    velocity = (b - omega * displacement) * decay;
+  } else {
+    const zw = zeta * omega;
+    const root = omega * Math.sqrt(zeta * zeta - 1);
+    const r1 = -zw + root;
+    const r2 = -zw - root;
+    const c2 = (v0 - r1 * x0) / (r2 - r1);
+    const c1 = x0 - c2;
+    const e1 = Math.exp(r1 * dt);
+    const e2 = Math.exp(r2 * dt);
+    offset = c1 * e1 + c2 * e2;
+    velocity = c1 * r1 * e1 + c2 * r2 * e2;
+  }
   // A clamped spring stops the moment it reaches or crosses its target.
   const crossed =
-    spring.params.clamp === true &&
-    (offset === 0 || (x0 !== 0 && Math.sign(offset) !== Math.sign(x0)));
+    params.clamp === true && (offset === 0 || (x0 !== 0 && Math.sign(offset) !== Math.sign(x0)));
   const resting =
     Math.abs(offset) < springRest.displacement && Math.abs(velocity) < springRest.speed;
   if (crossed || resting) {
@@ -132,17 +166,16 @@ export function cubicBezier(
 ): number {
   if (x <= 0) return 0;
   if (x >= 1) return 1;
-  const curve = (s: number, a: number, b: number) => {
-    const r = 1 - s;
-    return 3 * r * r * s * a + 3 * r * s * s * b + s * s * s;
-  };
   let low = 0;
   let high = 1;
   let s = x;
   for (let i = 0; i < steps; i += 1) {
     s = (low + high) / 2;
-    if (curve(s, x1, x2) < x) low = s;
+    const r = 1 - s;
+    const cx = 3 * r * r * s * x1 + 3 * r * s * s * x2 + s * s * s;
+    if (cx < x) low = s;
     else high = s;
   }
-  return curve(s, y1, y2);
+  const r = 1 - s;
+  return 3 * r * r * s * y1 + 3 * r * s * s * y2 + s * s * s;
 }

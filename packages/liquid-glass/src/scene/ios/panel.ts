@@ -90,8 +90,11 @@ export function playTracks<T>(
     return null;
   const animations: Animation[] = [];
   const panels = tracks
-    .filter(({ element }) =>
-      element.matches("[data-lg-menu-popup],[data-lg-popover],[data-lg-dialog-popup]"),
+    .filter(
+      ({ element }) =>
+        element.hasAttribute("data-lg-menu-popup") ||
+        element.hasAttribute("data-lg-popover") ||
+        element.hasAttribute("data-lg-dialog-popup"),
     )
     .map(({ element }) => ({
       element,

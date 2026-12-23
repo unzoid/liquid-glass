@@ -4,10 +4,16 @@
  * came this way and premultiplies them itself where the engine doesn't.
  */
 const snapshots = new WeakSet<ImageBitmap>();
+/** Scratch canvases larger than this are shrunk to 0×0 after snapshotting to avoid pinning large mobile buffers. */
+const SCRATCH_KEEP_PIXELS = 256 * 256;
 
 export function snapshot(canvas: OffscreenCanvas): ImageBitmap {
   const image = canvas.transferToImageBitmap();
   snapshots.add(image);
+  if (canvas.width * canvas.height > SCRATCH_KEEP_PIXELS) {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
   return image;
 }
 

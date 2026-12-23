@@ -19,8 +19,11 @@ export function snapValue(value: number, { min, max, step }: SliderRange): numbe
   let next = clamp(value, min, max);
   if (step > 0) {
     next = min + Math.round((next - min) / step) * step;
+    if (Number.isInteger(step) && Number.isInteger(min)) return clamp(next, min, max);
     // Undo float drift so 0.1 steps give 0.3, not 0.30000000000000004.
-    const decimals = (String(step).split(".")[1] ?? "").length;
+    const text = String(step);
+    const dot = text.indexOf(".");
+    const decimals = dot < 0 ? 0 : text.length - dot - 1;
     next = clamp(Number(next.toFixed(decimals)), min, max);
   }
   return next;

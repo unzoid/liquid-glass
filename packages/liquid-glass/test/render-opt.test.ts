@@ -1,4 +1,5 @@
 import { expect, test } from "vite-plus/test";
+import { REFLECTION_REACH } from "../src/core/backdrop";
 import type { Material, Shape, SurfaceFrame } from "../src/protocol";
 import { DisplayList } from "../src/render/display-list";
 import {
@@ -82,6 +83,30 @@ function makeDraw(shapes: Shape[], overrides: Partial<GlassDraw> = {}): GlassDra
     ...overrides,
   };
 }
+
+test("regular glass samples a symmetric fan inside the captured reflection reach", () => {
+  const recording = recordingGl();
+  GlassPass.begin(recording.gl);
+  const fragment = recording
+    .named("shaderSource")
+    .map((call) => String(call.args[1]))
+    .find((source) => source.includes("vec3 ambientRim("));
+  expect(fragment).toContain(`#define REFLECTION_REACH ${REFLECTION_REACH.toFixed(1)}`);
+  const regular = fragment?.split("vec3 ambientRim(")[1]?.split("} else {")[0] ?? "";
+  const taps = [
+    ...regular.matchAll(/rayUV\s*\*\s*([\d.]+)(?:\s*([+-])\s*sideUV\s*\*\s*([\d.]+))?/g),
+  ];
+  const offsets = taps.map(([, along, sign, across]): [number, number] => [
+    Number(along),
+    (sign === "-" ? -1 : 1) * Number(across ?? 0),
+  ]);
+  expect(offsets).toHaveLength(5);
+  expect(offsets.filter(([, side]) => side === 0)).toHaveLength(1);
+  for (const [normal, side] of offsets) {
+    expect(Math.hypot(normal, side)).toBeLessThanOrEqual(1);
+    if (side !== 0) expect(offsets).toContainEqual([normal, -side]);
+  }
+});
 
 test("linear-filtered Gaussian kernel matches exact discrete Gaussian at all interior and edge texels", () => {
   const n = 48;

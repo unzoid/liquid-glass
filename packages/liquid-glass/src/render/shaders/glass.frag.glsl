@@ -286,10 +286,9 @@ float pressLight(float light, float tabLift) {
   return light * (uOptics.x > 0.5 ? dark : 0.3);
 }
 
-// Gather incident color along the outward normal, independent of the specular
-// light axis. Regular glass already has a low-pass view of the scene. Average
-// in its stored gamma and decode once. On clear glass spread the taps across
-// a narrow fan so individual strokes have less influence.
+// Gather incident color in a fan around the outward normal, independent of
+// the specular light axis. Regular glass already has a low-pass view of the
+// scene. Average in its stored gamma and decode once.
 vec3 ambientRim(vec3 lit, vec2 p, Field f, float wash) {
   vec3 outLit = lit;
   vec2 edge = p - f.d * f.n;
@@ -300,14 +299,12 @@ vec3 ambientRim(vec3 lit, vec2 p, Field f, float wash) {
   if (uFrosted == 1) {
     edgeUV = edge * uLocalToFrost.xy + uLocalToFrost.zw;
     vec2 rayUV = ray * uLocalToFrost.xy;
-    // The far tap counts in full: a glow a finger's width away still lights the rim.
-    vec3 far = textureLod(uFrost, edgeUV + rayUV, 0.0).rgb;
-    vec3 nearbyG = max(
-      0.42 * textureLod(uFrost, edgeUV + rayUV * 0.33, 0.0).rgb
-      + 0.34 * textureLod(uFrost, edgeUV + rayUV * 0.66, 0.0).rgb
-      + 0.24 * far,
-      0.62 * far
-    );
+    vec2 sideUV = vec2(-ray.y, ray.x) * uLocalToFrost.xy;
+    vec3 nearbyG = 0.30 * textureLod(uFrost, edgeUV + rayUV * 0.33, 0.0).rgb
+                 + 0.19 * (textureLod(uFrost, edgeUV + rayUV * 0.60 - sideUV * 0.16, 0.0).rgb
+                         + textureLod(uFrost, edgeUV + rayUV * 0.60 + sideUV * 0.16, 0.0).rgb)
+                 + 0.16 * (textureLod(uFrost, edgeUV + rayUV * 0.91 - sideUV * 0.27, 0.0).rgb
+                         + textureLod(uFrost, edgeUV + rayUV * 0.91 + sideUV * 0.27, 0.0).rgb);
     // Monotonic pow() preserves equality, so achromatic frost always has chroma 0.
     if (!(nearbyG.r == nearbyG.g && nearbyG.g == nearbyG.b)) {
       nearby = pow(nearbyG, vec3(uInvFrostGamma));

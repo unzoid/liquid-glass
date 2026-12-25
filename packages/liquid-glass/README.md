@@ -130,9 +130,13 @@ follow theme changes.
 
 ### Styling
 
-The library injects one small stylesheet. Its component defaults live in
-`@layer liquid-glass`, declared first, so any app style wins, layered or not. Sizes and colors
-are custom properties:
+The library injects one small stylesheet and needs no Tailwind config. Each default selector
+weighs a single attribute, so it beats element resets such as Tailwind v3 Preflight or
+normalize.css, and a utility or app class that comes later wins. On a page with cascade layers,
+such as Tailwind v4, the defaults go in `@layer liquid-glass` above `reset`, `theme` and `base`
+and below every other layer, `utilities` included. To pick the place yourself, name the layer in
+your own order, for example `@layer reset, liquid-glass, app;`. Sizes and colors are custom
+properties:
 
 | Property                                                                                   | Default                                      |
 | ------------------------------------------------------------------------------------------ | -------------------------------------------- |

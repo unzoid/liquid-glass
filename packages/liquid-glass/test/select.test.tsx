@@ -348,9 +348,9 @@ test("invalid select hides the trigger ring while morphed and matches proxy radi
   injectStyles(document);
   const styleText = document.querySelector("[data-lg-styles]")?.textContent ?? "";
   expect(styleText).toContain(
-    ":where([data-lg-button][data-lg-hidden][data-lg-face-proxied]){opacity:0}",
+    "[data-lg-button]:where([data-lg-hidden][data-lg-face-proxied]){opacity:0}",
   );
-  expect(styleText).toContain("[data-lg-select-trigger]:not([data-lg-menu-face-proxy])");
+  expect(styleText).toContain("[data-lg-select-trigger]:where(:not([data-lg-menu-face-proxy]))");
 
   const fakeSurface = (element: HTMLElement): GlassSurfaceHandle => ({
     id: 1,

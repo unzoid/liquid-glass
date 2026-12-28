@@ -464,6 +464,41 @@ test("GlassMorph preserves ResizeObserver across expanded toggles when pieces do
   ctx.unmount();
 });
 
+test("the button ring follows press, drag and release without focus", () => {
+  const ctx = createMockScene();
+  ctx.render(createElement(GlassButton, null, "Press"));
+  const button = document.querySelector<HTMLButtonElement>("[data-lg-button]")!;
+  const face = button.querySelector<HTMLElement>("[data-lg-button-face]")!;
+  const ring = button.querySelector<HTMLElement>("[data-lg-button-ring]")!;
+  button.getBoundingClientRect = () => new DOMRect(0, 0, 120, 40);
+  const pointer = (type: string, clientX: number) => {
+    const event = new MouseEvent(type, { bubbles: true, button: 0, clientX, clientY: 20 });
+    Object.defineProperty(event, "pointerId", { value: 7 });
+    act(() => {
+      button.dispatchEvent(event);
+    });
+  };
+
+  pointer("pointerdown", 60);
+  ctx.tick(30);
+  expect(document.activeElement).not.toBe(button);
+  const held = face.style.transform;
+  expect(held).not.toBe("");
+  expect(ring.style.transform).toBe(held);
+  expect(ring.style.borderRadius).not.toBe("");
+  pointer("pointermove", 95);
+  ctx.tick(10);
+  expect(face.style.transform).not.toBe(held);
+  expect(ring.style.transform).toBe(face.style.transform);
+  pointer("pointerup", 95);
+  ctx.tick(2);
+  expect(ring.style.transform).toBe(face.style.transform);
+  ctx.tick(150);
+  expect(ring.style.transform).toBe("");
+  expect(ring.style.borderRadius).toBe("");
+  ctx.unmount();
+});
+
 test("resting GlassButton does zero redundant glide writes on idle re-render wakes", () => {
   const ctx = createMockScene(true);
   ctx.render(createElement(GlassButton, null, "Rest"));

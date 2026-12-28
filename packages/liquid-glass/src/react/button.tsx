@@ -156,7 +156,8 @@ export function GlassButton({
       }
       if (
         ring.current &&
-        (select ||
+        (transform ||
+          select ||
           applied.current.ringRadius ||
           applied.current.ringTransform ||
           ring.current.style.borderRadius ||

@@ -61,7 +61,8 @@ export const freshClass = "lg-fresh";
 
 const machineryCss = `
 [data-lg-canvas]{position:absolute;display:block;z-index:-1;pointer-events:none;margin:0;padding:0;border:0;max-width:none;max-height:none;background:none}
-@supports (-webkit-touch-callout:none){[data-lg-canvas]{will-change:transform}}
+/* Promoting the 1×1 placeholder can leave the first glass frame blurry on iOS. */
+@supports (-webkit-touch-callout:none){[data-lg-canvas]:where(:not([width="1"][height="1"])){will-change:transform}}
 [data-lg-surface]{isolation:isolate}
 .${rateClass}{position:fixed;top:0;left:0;width:1px;height:1px;pointer-events:none}
 .${rateMarkClass}{position:absolute;top:0;left:0;width:1px;height:1px;pointer-events:none;background:color-mix(in srgb,currentColor 1%,transparent);animation:lg-rate 1s linear infinite}

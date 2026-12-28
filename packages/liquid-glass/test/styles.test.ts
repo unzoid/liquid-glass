@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { expect, test } from "vite-plus/test";
 import { componentCss, injectStyles } from "../src/scene/styles";
+import { createSurfaceCanvas } from "../src/scene/surface";
 
 type Cascade = "explicit-layer" | "layered" | "unlayered";
 
@@ -46,6 +47,24 @@ function holdSheet(doc: Document, css: string): CSSStyleSheet {
   });
   return sheet;
 }
+
+test("iOS promotes a surface canvas only after it leaves its 1×1 placeholder size", () => {
+  const doc = page();
+  injectStyles(doc);
+  const rules = styleRules(injected(doc).sheet!.cssRules, doc.defaultView!);
+  const promotes = (canvas: HTMLCanvasElement) =>
+    rules.some(
+      (rule) =>
+        rule.style.getPropertyValue("will-change") === "transform" &&
+        canvas.matches(rule.selectorText),
+    );
+  const canvas = createSurfaceCanvas(doc);
+  doc.body.append(canvas);
+  expect(promotes(canvas)).toBe(false);
+  canvas.width = 498;
+  canvas.height = 312;
+  expect(promotes(canvas)).toBe(true);
+});
 
 test("a page without cascade layers gets unlayered defaults first in <head>", () => {
   const doc = page(

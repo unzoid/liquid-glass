@@ -257,6 +257,11 @@ color. Slider and switch thumbs keep their own lighting.
 The optional `specular` setting moves the directional highlights with the pointer or device
 tilt where available. Nearby color responds to the scene even with `specular` off (the default).
 
+The built-in menu and select triggers keep these highlights off even when the scene enables
+them. Use `<GlassMenuTrigger specular>` or `<GlassSelectTrigger specular />` to enable them on
+the button. The popup keeps its own lighting. For a custom menu trigger, set `specular` on
+the glass button passed to `render` directly.
+
 ### Clear or tinted regular glass (`tintAmount`)
 
 The scene's `tintAmount` changes regular glass everywhere: toward "clear" more of what is behind

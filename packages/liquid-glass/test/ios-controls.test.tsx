@@ -747,6 +747,41 @@ describe("a menu on a toolbar", () => {
   });
 });
 
+test("menu and select triggers opt into moving highlights independently", () => {
+  const triggers = (menu?: boolean, select?: boolean) => (
+    <>
+      <GlassMenu>
+        <GlassMenuTrigger specular={menu}>More</GlassMenuTrigger>
+      </GlassMenu>
+      <GlassSelect>
+        <GlassSelectTrigger aria-label="Sort" specular={select} />
+      </GlassSelect>
+    </>
+  );
+  const c = controls(triggers());
+  const menu = get("[aria-haspopup=menu]");
+  const select = get("[role=combobox]");
+  const highlights = () => [c.options.get(menu)?.specular, c.options.get(select)?.specular];
+  expect(highlights()).toEqual([false, false]);
+  c.render(triggers(true, false));
+  expect(highlights()).toEqual([true, false]);
+  c.render(triggers(false, true));
+  expect(highlights()).toEqual([false, true]);
+  c.render(triggers());
+  expect(highlights()).toEqual([false, false]);
+  c.unmount();
+});
+
+test("a custom menu trigger keeps its own highlight setting", () => {
+  const c = controls(
+    <GlassMenu>
+      <GlassMenuTrigger specular={false} render={<GlassButton specular>More</GlassButton>} />
+    </GlassMenu>,
+  );
+  expect(c.options.get(get("[aria-haspopup=menu]"))?.specular).toBe(true);
+  c.unmount();
+});
+
 test("a menu with an automatic side opens towards the roomier half", () => {
   vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockReturnValue(250);
   vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(44);

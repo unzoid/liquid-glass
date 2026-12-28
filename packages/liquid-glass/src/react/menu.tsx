@@ -209,7 +209,9 @@ export function GlassMenu({
 export const GlassContextMenu = GlassMenu;
 export type GlassContextMenuProps = GlassMenuProps;
 
-export interface GlassMenuTriggerProps extends Omit<GlassButtonProps, "specular"> {
+export interface GlassMenuTriggerProps extends GlassButtonProps {
+  /** Moving highlights on the built-in button. Defaults to false even when enabled on the scene. */
+  specular?: boolean;
   /**
    * Render this element as the trigger instead of a `GlassButton` (a `GlassToolbarButton` in a
    * toolbar, or any button of your own), with the trigger's props merged into it. A glass
@@ -220,6 +222,7 @@ export interface GlassMenuTriggerProps extends Omit<GlassButtonProps, "specular"
 
 /** The button that opens the menu: a `GlassButton`, or the element given as `render`. */
 export function GlassMenuTrigger({
+  specular = false,
   ref,
   onClick,
   onKeyDown,
@@ -264,7 +267,7 @@ export function GlassMenuTrigger({
       {...props}
       {...own}
       ref={mergedRef}
-      specular={false}
+      specular={specular}
       data-lg-face-proxied={faceHost ? "" : undefined}
     >
       {face}

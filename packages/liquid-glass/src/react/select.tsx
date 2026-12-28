@@ -162,7 +162,9 @@ function optionMeta(node: ReactNode, value: string): OptionMeta | undefined {
   return optionMeta(props.children, value);
 }
 
-export interface GlassSelectTriggerProps extends Omit<GlassButtonProps, "specular" | "value"> {
+export interface GlassSelectTriggerProps extends Omit<GlassButtonProps, "value"> {
+  /** Moving highlights on the trigger. Defaults to false even when enabled on the scene. */
+  specular?: boolean;
   /** What it shows while nothing is chosen. Default: the select's `placeholder`. */
   placeholder?: ReactNode;
   /** Trigger height and padding. Default: "default". */
@@ -180,6 +182,7 @@ export function GlassSelectTrigger({
   invalid,
   icon,
   tint,
+  specular = false,
   ref,
   onClick,
   onKeyDown,
@@ -225,7 +228,7 @@ export function GlassSelectTrigger({
     <GlassButton
       {...props}
       ref={mergedRef}
-      specular={false}
+      specular={specular}
       tint={tint ?? (isInvalid ? "rgb(255 59 48 / 0.1)" : undefined)}
       id={menu.triggerId}
       role="combobox"
